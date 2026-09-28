@@ -1,0 +1,46 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+
+from app.core.config import settings
+from app.api.v1.router import router as quant_router
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version=settings.VERSION,
+    description="Nextify Blog 量化实验室专业微服务后端 (FastAPI + 回测计算引擎)",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+# 允许跨域
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 注册量化 API 路由（同时支持 /api/quant 和 /quant 前缀，完美适配直连与 Nginx 反代）
+app.include_router(quant_router, prefix="/api/quant")
+app.include_router(quant_router, prefix="/quant")
+
+
+@app.get("/")
+async def root():
+    return {
+        "status": "healthy",
+        "service": settings.PROJECT_NAME,
+        "version": settings.VERSION,
+        "docs": "/docs",
+    }
+
+
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=True)

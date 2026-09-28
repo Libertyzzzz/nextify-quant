@@ -1,0 +1,31 @@
+from typing import List
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    PROJECT_NAME: str = "Nextify Quant Service"
+    VERSION: str = "1.0.0"
+    API_V1_STR: str = "/api/quant"
+    
+    # 允许的跨域来源
+    CORS_ORIGINS: List[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8080",
+        "https://nextify.cn",
+        "http://nextify.cn",
+    ]
+    
+    # 服务监听配置
+    HOST: str = "0.0.0.0"
+    PORT: int = 8000
+    
+    # 行情数据配置
+    DEFAULT_SYMBOL: str = "BTC-USDT"
+    DEFAULT_TIMEFRAME: str = "1D"
+
+    class Config:
+        case_sensitive = True
+
+
+settings = Settings()
