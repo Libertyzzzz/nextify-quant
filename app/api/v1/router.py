@@ -1,42 +1,44 @@
-from typing import List
-from fastapi import APIRouter, HTTPException
+from datetime import datetime, timedelta
+from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Query
 
 from app.schemas.quant import (
     BacktestRequest,
-    BacktestResponse,
+    IndexKLineResponse,
+    OverviewRange,
     QuantStrategy,
     StrategySaveRequest,
     StandardResponse,
 )
 from app.engine.backtest_engine import backtest_engine
+from app.services.market_data import MarketDataUnavailableError, market_data_service
 
 router = APIRouter(prefix="", tags=["量化回测与策略"])
 
-# 内置策略模板
 DEFAULT_STRATEGIES: List[QuantStrategy] = [
     QuantStrategy(
         id=1,
         name="均线交叉",
         type="ma-cross",
-        description="用短周期均线 (MA10) 突破长周期均线 (MA30) 识别中期趋势切换。",
+        description="使用短周期均线 (MA10) 上穿/下穿长周期均线 (MA30) 捕捉指数趋势切换。",
     ),
     QuantStrategy(
         id=2,
         name="动量突破",
         type="momentum",
-        description="捕捉价格突破近期高点 (Donchian通道) 后的延续行情。",
+        description="当指数突破前 20 期高点时建仓顺势跟踪，跌破前 20 期低点时止损离场。",
     ),
     QuantStrategy(
         id=3,
         name="RSI 反转",
         type="rsi",
-        description="观察相对强弱指数超买超卖区间，寻找均值回归与反转机会。",
+        description="基于 RSI(14) 超卖超买区间识别情绪极端点，捕捉指数均值回归机会。",
     ),
     QuantStrategy(
         id=4,
         name="自定义模型",
         type="custom",
-        description="结合均线趋势过滤与动量震荡的多因子自适应量化组合策略。",
+        description="结合 MA12 趋势过滤与 RSI 动量阈值的多因子自适应组合策略。",
     ),
 ]
 
@@ -47,15 +49,105 @@ async def get_strategies():
     return StandardResponse(code=200, message="success", data=DEFAULT_STRATEGIES)
 
 
+@router.get("/markets/overview", response_model=StandardResponse)
+async def get_markets_overview(
+    range: OverviewRange = Query(default="1d", description="视图周期: 1d=分时, 1m=近1月, 1y=近1年"),
+    force: bool = Query(default=False, description="是否强制刷新缓存"),
+):
+    """批量获取核心指数分时/阶段走势看板（A股 + 恒生科技 + 纳指/标普500）"""
+    try:
+        result = await market_data_service.get_markets_overview(range_type=range, force=force)
+        return StandardResponse(code=200, message="success", data=result.model_dump())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"市场看板获取异常: {str(e)}")
+
+
+@router.get("/kline/{symbol}", response_model=StandardResponse)
+async def get_index_kline(
+    symbol: str,
+    start_date: Optional[str] = Query(default=None, description="起始日期 YYYY-MM-DD"),
+    end_date: Optional[str] = Query(default=None, description="结束日期 YYYY-MM-DD"),
+    timeframe: str = Query(default="1D", description="周期: 1D, 1W, 1M"),
+):
+    """获取指定指数的真实历史 K 线与均线数据"""
+    end_str = end_date or datetime.now().strftime("%Y-%m-%d")
+    start_str = start_date or (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
+
+    try:
+        cfg = market_data_service.resolve_config(symbol)
+    except MarketDataUnavailableError as e:
+        return StandardResponse(
+            code=200,
+            message=str(e),
+            data=IndexKLineResponse(
+                symbol=symbol,
+                name=symbol,
+                market="UNKNOWN",
+                available=False,
+                error=e.reason,
+            ).model_dump(),
+        )
+
+    try:
+        df, source = market_data_service.get_historical_bars(
+            symbol=cfg.symbol,
+            timeframe=timeframe,
+            start_date=start_str,
+            end_date=end_str,
+        )
+        df = df.copy()
+        df["ma5"] = df["close"].rolling(window=5, min_periods=1).mean()
+        df["ma20"] = df["close"].rolling(window=20, min_periods=1).mean()
+
+        closes = df["close"].astype(float).tolist()
+        running_max = closes[0] if closes else 1.0
+        drawdowns: List[float] = []
+        for c in closes:
+            if c > running_max:
+                running_max = c
+            drawdowns.append(round((c - running_max) / running_max * 100.0, 2) if running_max > 0 else 0.0)
+
+        payload = IndexKLineResponse(
+            symbol=cfg.symbol,
+            name=cfg.name,
+            market=cfg.market,
+            available=True,
+            source=source,
+            dates=df["date"].tolist(),
+            kline=[
+                [round(float(r["open"]), 2), round(float(r["close"]), 2), round(float(r["low"]), 2), round(float(r["high"]), 2)]
+                for _, r in df.iterrows()
+            ],
+            volumes=[round(float(v), 2) for v in df["volume"].tolist()],
+            ma5=[round(float(v), 2) for v in df["ma5"].tolist()],
+            ma20=[round(float(v), 2) for v in df["ma20"].tolist()],
+            drawdowns=drawdowns,
+        )
+        return StandardResponse(code=200, message="success", data=payload.model_dump())
+    except MarketDataUnavailableError as e:
+        return StandardResponse(
+            code=200,
+            message=str(e),
+            data=IndexKLineResponse(
+                symbol=cfg.symbol,
+                name=cfg.name,
+                market=cfg.market,
+                available=False,
+                error=e.reason,
+            ).model_dump(),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"K线数据获取异常: {str(e)}")
+
+
 @router.post("/backtest/run", response_model=StandardResponse)
 async def run_backtest(req: BacktestRequest):
-    """
-    执行量化策略回测
-    计算资产净值曲线、回撤曲线、成交明细流水及绩效摘要
-    """
+    """执行量化策略回测，返回净值曲线、买入持有基准、回撤曲线、成交明细及绩效摘要"""
     try:
         result = backtest_engine.run(req)
         return StandardResponse(code=200, message="回测执行成功", data=result)
+    except MarketDataUnavailableError as e:
+        return StandardResponse(code=503, message=e.reason, data=None)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"回测计算异常: {str(e)}")
 
@@ -70,12 +162,14 @@ async def save_strategy(req: StrategySaveRequest):
 
 @router.get("/symbols", response_model=StandardResponse)
 async def get_symbols():
-    """获取可用标的与周期配置"""
+    """获取可用指数标的清单与周期配置"""
+    catalog = market_data_service.get_catalog()
     return StandardResponse(
         code=200,
         message="success",
         data={
-            "symbols": ["BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT"],
-            "timeframes": ["15m", "1H", "4H", "1D"],
+            "catalog": [item.model_dump() for item in catalog],
+            "symbols": [item.symbol for item in catalog],
+            "timeframes": ["1D", "1W", "1M"],
         },
     )

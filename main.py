@@ -4,6 +4,7 @@ import uvicorn
 
 from app.core.config import settings
 from app.api.v1.router import router as quant_router
+from app.api.v1.swcs_router import router as swcs_router
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -25,6 +26,10 @@ app.add_middleware(
 # 注册量化 API 路由（同时支持 /api/quant 和 /quant 前缀，完美适配直连与 Nginx 反代）
 app.include_router(quant_router, prefix="/api/quant")
 app.include_router(quant_router, prefix="/quant")
+
+# 注册 SWCS 路由
+app.include_router(swcs_router, prefix="/api/quant/swcs")
+app.include_router(swcs_router, prefix="/quant/swcs")
 
 
 @app.get("/")

@@ -1,119 +1,1339 @@
-from datetime import datetime, timedelta
+import asyncio
+import json
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+import httpx
 import numpy as np
 import pandas as pd
-from typing import Optional
+from cachetools import TTLCache
+
+from app.schemas.quant import (
+    IndexCardSnapshot,
+    IndexCatalogItem,
+    IndexSparkPoint,
+    MarketCode,
+    MarketOverviewResponse,
+    OverviewRange,
+)
+
+logger = logging.getLogger(__name__)
+
+NY_TZ = ZoneInfo("America/New_York")
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+}
+YAHOO_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+}
+EASTMONEY_HEADERS = {
+    **DEFAULT_HEADERS,
+    "Referer": "https://quote.eastmoney.com/",
+}
+CNN_HEADERS = {
+    **DEFAULT_HEADERS,
+    "Referer": "https://edition.cnn.com/",
+}
+
+
+class MarketDataUnavailableError(Exception):
+    """当所有公开数据源均无法获取指定标的/指数行情时抛出"""
+
+    def __init__(self, symbol: str, reason: str):
+        self.symbol = symbol
+        self.reason = reason
+        super().__init__(f"{symbol}: {reason}")
+
+
+@dataclass(frozen=True)
+class IndexConfig:
+    symbol: str
+    name: str
+    market: MarketCode
+    featured: bool
+    currency: str
+    session_labels: Tuple[str, ...]
+    unit: Optional[str] = None
+    tx_code: Optional[str] = None
+    em_secid: Optional[str] = None
+    sina_hk: Optional[str] = None
+    sina_us: Optional[str] = None
+    yf_symbol: Optional[str] = None
+
+
+INDEX_CATALOG: List[IndexConfig] = [
+    IndexConfig(
+        symbol="SH000001",
+        name="上证指数",
+        market="CN",
+        featured=True,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000001",
+        em_secid="1.000001",
+        yf_symbol="000001.SS",
+    ),
+    IndexConfig(
+        symbol="SZ399006",
+        name="创业板指",
+        market="CN",
+        featured=True,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sz399006",
+        em_secid="0.399006",
+        yf_symbol="399006.SZ",
+    ),
+    IndexConfig(
+        symbol="SH000300",
+        name="沪深300",
+        market="CN",
+        featured=True,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000300",
+        em_secid="1.000300",
+        yf_symbol="000300.SS",
+    ),
+    IndexConfig(
+        symbol="SH000688",
+        name="科创50",
+        market="CN",
+        featured=True,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000688",
+        em_secid="1.000688",
+    ),
+    IndexConfig(
+        symbol="HSTECH",
+        name="恒生科技",
+        market="HK",
+        featured=True,
+        currency="HKD",
+        session_labels=("09:30", "12:00/13:00", "16:00"),
+        tx_code="hkHSTECH",
+        em_secid="124.HSTECH",
+        sina_hk="HSTECH",
+    ),
+    IndexConfig(
+        symbol="IXIC",
+        name="纳斯达克综合",
+        market="US",
+        featured=True,
+        currency="USD",
+        session_labels=("09:30", "12:45", "16:00 ET"),
+        em_secid="100.NDX",
+        sina_us=".IXIC",
+        yf_symbol="^IXIC",
+    ),
+    IndexConfig(
+        symbol="NDX",
+        name="纳斯达克100",
+        market="US",
+        featured=True,
+        currency="USD",
+        session_labels=("09:30", "12:45", "16:00 ET"),
+        sina_us=".NDX",
+        yf_symbol="^NDX",
+    ),
+    IndexConfig(
+        symbol="SPX",
+        name="标普500",
+        market="US",
+        featured=True,
+        currency="USD",
+        session_labels=("09:30", "12:45", "16:00 ET"),
+        em_secid="100.SPX",
+        sina_us=".INX",
+        yf_symbol="^GSPC",
+    ),
+    IndexConfig(
+        symbol="US10Y",
+        name="美债10Y收益率",
+        market="MACRO",
+        featured=True,
+        currency="USD",
+        unit="%",
+        session_labels=("08:20", "12:00", "15:00 ET"),
+        yf_symbol="^TNX",
+    ),
+    IndexConfig(
+        symbol="SHGOLD",
+        name="上海黄金 Au99.99",
+        market="GOLD",
+        featured=True,
+        currency="CNY",
+        unit="元/克",
+        session_labels=("20:00", "09:00", "15:30"),
+    ),
+    IndexConfig(
+        symbol="XAUUSD",
+        name="伦敦金现货",
+        market="GOLD",
+        featured=True,
+        currency="USD",
+        unit="美元/盎司",
+        session_labels=("00:00", "12:00", "24:00"),
+        em_secid="122.XAU",
+        yf_symbol="GC=F",
+    ),
+    IndexConfig(
+        symbol="FNG",
+        name="贪婪指数 F&G",
+        market="MACRO",
+        featured=True,
+        currency="IDX",
+        unit="/100",
+        session_labels=("近30日", "中性 50", "最新"),
+    ),
+    IndexConfig(
+        symbol="VIX",
+        name="恐慌指数 VIX",
+        market="MACRO",
+        featured=True,
+        currency="IDX",
+        session_labels=("09:30", "12:45", "16:00 ET"),
+        yf_symbol="^VIX",
+    ),
+    IndexConfig(
+        symbol="SH000905",
+        name="中证500",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000905",
+        em_secid="1.000905",
+    ),
+]
+
+INDEX_MAP: Dict[str, IndexConfig] = {cfg.symbol: cfg for cfg in INDEX_CATALOG}
+
+SYMBOL_ALIASES: Dict[str, str] = {
+    "000001": "SH000001",
+    "000001.SS": "SH000001",
+    "399006": "SZ399006",
+    "399006.SZ": "SZ399006",
+    "000300": "SH000300",
+    "000300.SS": "SH000300",
+    "000688": "SH000688",
+    "000905": "SH000905",
+    "^HSTECH": "HSTECH",
+    ".IXIC": "IXIC",
+    "^IXIC": "IXIC",
+    ".INX": "SPX",
+    "^GSPC": "SPX",
+    "SP500": "SPX",
+    ".NDX": "NDX",
+    "^NDX": "NDX",
+    "^TNX": "US10Y",
+    "TNX": "US10Y",
+    "AU99.99": "SHGOLD",
+    "AU9999": "SHGOLD",
+    "XAU": "XAUUSD",
+    "GC=F": "XAUUSD",
+    "^VIX": "VIX",
+    "FEAR_GREED": "FNG",
+    "GREED": "FNG",
+}
+
+FNG_RATING_MAP: Dict[str, str] = {
+    "extreme fear": "极度恐惧",
+    "fear": "恐惧",
+    "neutral": "中性",
+    "greed": "贪婪",
+    "extreme greed": "极度贪婪",
+}
+
+
+def _fng_rating_cn(rating: Optional[str], score: float) -> str:
+    if rating and rating.lower().strip() in FNG_RATING_MAP:
+        return FNG_RATING_MAP[rating.lower().strip()]
+    if score < 25:
+        return "极度恐惧"
+    if score < 45:
+        return "恐惧"
+    if score <= 55:
+        return "中性"
+    if score <= 75:
+        return "贪婪"
+    return "极度贪婪"
+
+
+def _vix_status_cn(val: float) -> str:
+    if val < 15:
+        return "低波动"
+    if val < 20:
+        return "正常"
+    if val < 30:
+        return "偏恐慌"
+    return "高度恐慌"
+
+
+def _downsample_points(points: List[IndexSparkPoint], max_points: int = 80) -> List[IndexSparkPoint]:
+    if len(points) <= max_points:
+        return points
+    indices = np.linspace(0, len(points) - 1, max_points, dtype=int)
+    deduped = []
+    seen = set()
+    for idx in indices:
+        i = int(idx)
+        if i not in seen:
+            seen.add(i)
+            deduped.append(points[i])
+    return deduped
+
+
+def _running_mean(values: List[float]) -> List[float]:
+    avgs: List[float] = []
+    acc = 0.0
+    for idx, val in enumerate(values, start=1):
+        acc += val
+        avgs.append(round(acc / idx, 2))
+    return avgs
 
 
 class MarketDataService:
-    """行情数据服务：提供真实及模拟历史 K 线数据 (OHLCV)"""
+    """A股 / 恒生科技 / 美股 / 黄金 / 美债10Y / 恐慌与贪婪指数统一公开数据服务"""
+
+    _intraday_overview_cache: TTLCache = TTLCache(maxsize=10, ttl=60)
+    _period_overview_cache: TTLCache = TTLCache(maxsize=10, ttl=900)
+    _daily_cache: TTLCache = TTLCache(maxsize=200, ttl=4 * 3600)
+    _cnn_cache: TTLCache = TTLCache(maxsize=4, ttl=900)
+    _overview_locks: Dict[Tuple[int, str], asyncio.Lock] = {}
+    _yf_semaphores: Dict[int, asyncio.Semaphore] = {}
+
+    @classmethod
+    def _get_overview_lock(cls, range_type: str) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        key = (loop_id, range_type)
+        if key not in cls._overview_locks:
+            cls._overview_locks[key] = asyncio.Lock()
+        return cls._overview_locks[key]
+
+    @classmethod
+    def _get_yf_semaphore(cls) -> asyncio.Semaphore:
+        loop_id = id(asyncio.get_running_loop())
+        if loop_id not in cls._yf_semaphores:
+            cls._yf_semaphores[loop_id] = asyncio.Semaphore(2)
+        return cls._yf_semaphores[loop_id]
+
+    @classmethod
+    def resolve_config(cls, symbol: str) -> IndexConfig:
+        raw = (symbol or "").strip().upper()
+        canonical = SYMBOL_ALIASES.get(raw, raw)
+        cfg = INDEX_MAP.get(canonical)
+        if not cfg:
+            raise MarketDataUnavailableError(symbol, f"未收录或暂不支持标的代码: {symbol}")
+        return cfg
+
+    @classmethod
+    def get_catalog(cls) -> List[IndexCatalogItem]:
+        return [
+            IndexCatalogItem(
+                symbol=cfg.symbol,
+                name=cfg.name,
+                market=cfg.market,
+                featured=cfg.featured,
+                currency=cfg.currency,
+                unit=cfg.unit,
+                sessionLabels=list(cfg.session_labels),
+            )
+            for cfg in INDEX_CATALOG
+        ]
+
+    # ════════════════════════════════════════════════════════════════
+    # 1. 看板批量接口 (13 卡片矩阵，单飞保护 + 分级 TTL 缓存)
+    # ════════════════════════════════════════════════════════════════
+
+    async def get_markets_overview(
+        self, range_type: OverviewRange = "1d", force: bool = False
+    ) -> MarketOverviewResponse:
+        cache = self._intraday_overview_cache if range_type == "1d" else self._period_overview_cache
+        if not force and range_type in cache:
+            return cache[range_type]
+
+        lock = self._get_overview_lock(range_type)
+        async with lock:
+            if not force and range_type in cache:
+                return cache[range_type]
+
+            featured = [cfg for cfg in INDEX_CATALOG if cfg.featured]
+            if range_type == "1d":
+                async with httpx.AsyncClient(timeout=9.0, follow_redirects=True) as client:
+                    cards = await asyncio.gather(
+                        *(self._fetch_intraday_card(client, cfg) for cfg in featured)
+                    )
+            else:
+                cards = await asyncio.gather(
+                    *(asyncio.to_thread(self._fetch_period_card, cfg, range_type) for cfg in featured)
+                )
+
+            unavailable = [c.symbol for c in cards if not c.available]
+            response = MarketOverviewResponse(
+                range=range_type,
+                updatedAt=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                indices=list(cards),
+                unavailableSymbols=unavailable,
+            )
+            cache[range_type] = response
+            return response
+
+    async def _fetch_intraday_card(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> IndexCardSnapshot:
+        errors: List[str] = []
+
+        if cfg.symbol == "SHGOLD":
+            providers = [
+                ("SGE 上金所", lambda c, k: asyncio.to_thread(self._fetch_sge_intraday, k)),
+                ("Sina 沪金", lambda c, k: asyncio.to_thread(self._fetch_shfe_au0_intraday, k)),
+            ]
+        elif cfg.symbol == "XAUUSD":
+            providers = [
+                ("Eastmoney 伦敦金", self._fetch_em_trends),
+                ("Yahoo Gold", self._fetch_yf_intraday),
+            ]
+        elif cfg.symbol == "FNG":
+            providers = [
+                ("CNN Fear & Greed", self._fetch_cnn_fng_card),
+            ]
+        elif cfg.symbol == "US10Y":
+            providers = [
+                ("Yahoo Finance", self._fetch_yf_intraday),
+                ("AkShare 美债10Y", lambda c, k: asyncio.to_thread(self._fetch_us10y_recent_card, k)),
+            ]
+        elif cfg.symbol == "VIX":
+            providers = [
+                ("Yahoo Finance", self._fetch_yf_intraday),
+            ]
+        elif cfg.market in ("CN", "HK"):
+            providers = [
+                ("Tencent", self._fetch_tx_minute),
+                ("Eastmoney", self._fetch_em_trends),
+            ]
+        else:
+            providers = [
+                ("Yahoo Finance", self._fetch_yf_intraday),
+                ("Sina US", self._fetch_sina_us_intraday),
+                ("Eastmoney", self._fetch_em_trends),
+            ]
+
+        for provider_name, fetcher in providers:
+            try:
+                card = await fetcher(client, cfg)
+                if card and card.points:
+                    return card
+            except Exception as exc:
+                msg = f"{provider_name}: {type(exc).__name__} - {str(exc)[:80]}"
+                logger.warning("Intraday fetch failed [%s/%s]: %s", cfg.symbol, provider_name, msg)
+                errors.append(msg)
+
+        return IndexCardSnapshot(
+            symbol=cfg.symbol,
+            name=cfg.name,
+            market=cfg.market,
+            available=False,
+            unit=cfg.unit,
+            error="公开接口暂不可用 (" + "; ".join(errors) + ")" if errors else "暂无可用数据",
+            sessionLabels=list(cfg.session_labels),
+        )
+
+    async def _fetch_tx_minute(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        if not cfg.tx_code:
+            return None
+        resp = await client.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+            params={"code": cfg.tx_code},
+            headers=DEFAULT_HEADERS,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        node = (payload.get("data") or {}).get(cfg.tx_code) or {}
+        minute_block = node.get("data") or {}
+        raw_lines = minute_block.get("data") or []
+        if len(raw_lines) < 2:
+            raise ValueError("腾讯分时返回点数不足")
+
+        times: List[str] = []
+        prices: List[float] = []
+        for line in raw_lines:
+            parts = str(line).split()
+            if len(parts) < 2:
+                continue
+            hhmm = parts[0]
+            try:
+                price_val = float(parts[1])
+            except ValueError:
+                continue
+            label = f"{hhmm[:2]}:{hhmm[2:4]}" if len(hhmm) >= 4 else hhmm
+            times.append(label)
+            prices.append(price_val)
+
+        if len(prices) < 2:
+            raise ValueError("腾讯分时解析有效点位不足")
+
+        qt = (node.get("qt") or {}).get(cfg.tx_code) or []
+        prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else prices[0]
+        latest_price = float(qt[3]) if len(qt) > 3 and qt[3] else prices[-1]
+
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+
+        raw_date = str(minute_block.get("date") or "")
+        trade_date = (
+            f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
+            if len(raw_date) == 8
+            else datetime.now().strftime("%Y-%m-%d")
+        )
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Tencent",
+            trade_date=trade_date,
+            price=latest_price,
+            prev_close=prev_close,
+            high=max(prices),
+            low=min(prices),
+            points=points,
+        )
+
+    async def _fetch_em_trends(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        if not cfg.em_secid:
+            return None
+        resp = await client.get(
+            "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
+            params={
+                "secid": cfg.em_secid,
+                "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                "ndays": 1,
+            },
+            headers=EASTMONEY_HEADERS,
+        )
+        resp.raise_for_status()
+        data = (resp.json() or {}).get("data") or {}
+        trends = data.get("trends") or []
+        if len(trends) < 2:
+            raise ValueError("东方财富分时数据为空")
+
+        points_all: List[IndexSparkPoint] = []
+        prices: List[float] = []
+        trade_date = ""
+        for item in trends:
+            cols = str(item).split(",")
+            if len(cols) < 3:
+                continue
+            dt_str = cols[0]
+            try:
+                p_val = float(cols[2])
+                avg_val = float(cols[7]) if len(cols) > 7 and cols[7] else p_val
+            except ValueError:
+                continue
+            if " " in dt_str:
+                trade_date, time_str = dt_str.split(" ", 1)
+            else:
+                time_str = dt_str
+            prices.append(p_val)
+            points_all.append(IndexSparkPoint(time=time_str[:5], price=round(p_val, 2), avg=round(avg_val, 2)))
+
+        if len(prices) < 2:
+            raise ValueError("东方财富分时解析点数不足")
+
+        prev_close = float(data.get("preClose") or prices[0])
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Eastmoney",
+            trade_date=trade_date or datetime.now().strftime("%Y-%m-%d"),
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(prices),
+            low=min(prices),
+            points=_downsample_points(points_all),
+        )
+
+    async def _fetch_yf_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        if not cfg.yf_symbol:
+            return None
+        sem = self._get_yf_semaphore()
+        resp = None
+        last_exc: Optional[Exception] = None
+        async with sem:
+            for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                try:
+                    r = await client.get(
+                        f"https://{host}/v8/finance/chart/{cfg.yf_symbol}",
+                        params={"range": "1d", "interval": "5m"},
+                        headers=YAHOO_HEADERS,
+                    )
+                    r.raise_for_status()
+                    resp = r
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    await asyncio.sleep(0.15)
+            await asyncio.sleep(0.12)
+
+        if resp is None:
+            raise last_exc or ValueError("Yahoo Finance 请求失败")
+
+        chart = (resp.json() or {}).get("chart") or {}
+        results = chart.get("result") or []
+        if not results:
+            raise ValueError("Yahoo Finance 返回为空")
+
+        node = results[0]
+        meta = node.get("meta") or {}
+        timestamps = node.get("timestamp") or []
+        quote = (node.get("indicators") or {}).get("quote", [{}])[0]
+        closes = quote.get("close") or []
+        highs = quote.get("high") or []
+        lows = quote.get("low") or []
+
+        times: List[str] = []
+        prices: List[float] = []
+        valid_highs: List[float] = []
+        valid_lows: List[float] = []
+        trade_date = ""
+
+        for idx, (ts, close_val) in enumerate(zip(timestamps, closes)):
+            if close_val is None:
+                continue
+            dt_ny = datetime.fromtimestamp(int(ts), tz=NY_TZ)
+            trade_date = dt_ny.strftime("%Y-%m-%d")
+            times.append(dt_ny.strftime("%H:%M"))
+            c_float = float(close_val)
+            prices.append(c_float)
+            h_val = highs[idx] if idx < len(highs) and highs[idx] is not None else c_float
+            l_val = lows[idx] if idx < len(lows) and lows[idx] is not None else c_float
+            valid_highs.append(float(h_val))
+            valid_lows.append(float(l_val))
+
+        if len(prices) < 2:
+            raise ValueError("Yahoo Finance 分时有效点位不足")
+
+        prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or prices[0])
+        latest_price = float(meta.get("regularMarketPrice") or prices[-1])
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+
+        status_label = _vix_status_cn(latest_price) if cfg.symbol == "VIX" else None
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Yahoo Finance",
+            trade_date=trade_date or datetime.now().strftime("%Y-%m-%d"),
+            price=latest_price,
+            prev_close=prev_close,
+            high=max(valid_highs) if valid_highs else max(prices),
+            low=min(valid_lows) if valid_lows else min(prices),
+            points=points,
+            status_label=status_label,
+        )
+
+    async def _fetch_sina_us_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        if not cfg.sina_us:
+            return None
+
+        sym = cfg.sina_us.lower()
+        min_resp, hq_resp = await asyncio.gather(
+            client.get(
+                "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/var_t=/US_MinKService.getMinK",
+                params={"symbol": sym, "type": 5},
+                headers=YAHOO_HEADERS,
+            ),
+            client.get(
+                f"https://hq.sinajs.cn/list=gb_{sym.lstrip('.')}",
+                headers={**YAHOO_HEADERS, "Referer": "https://finance.sina.com.cn"},
+            ),
+        )
+        min_resp.raise_for_status()
+        text = min_resp.text
+        start_idx = text.find("[")
+        end_idx = text.rfind("]")
+        if start_idx == -1 or end_idx == -1:
+            raise ValueError("Sina US 分时解析失败")
+        bars = json.loads(text[start_idx : end_idx + 1])
+        if not bars:
+            raise ValueError("Sina US 分时数据为空")
+
+        latest_day = str(bars[-1]["d"])[:10]
+        day_bars = [b for b in bars if str(b.get("d", "")).startswith(latest_day)]
+        prev_day_bars = [b for b in bars if str(b.get("d", ""))[:10] < latest_day]
+        if len(day_bars) < 2:
+            raise ValueError("Sina US 当日分时点数不足")
+
+        prices = [float(b["c"]) for b in day_bars]
+        highs = [float(b["h"]) for b in day_bars]
+        lows = [float(b["l"]) for b in day_bars]
+        times = [str(b["d"])[11:16] for b in day_bars]
+
+        prev_close = float(prev_day_bars[-1]["c"]) if prev_day_bars else float(day_bars[0]["o"])
+        if hq_resp.status_code == 200 and '"' in hq_resp.text:
+            hq_parts = hq_resp.text.split('"')[1].split(",")
+            if len(hq_parts) > 26 and hq_parts[26]:
+                try:
+                    prev_close = float(hq_parts[26])
+                except ValueError:
+                    pass
+
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Sina US",
+            trade_date=latest_day,
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(highs),
+            low=min(lows),
+            points=points,
+        )
+
+    def _fetch_sge_intraday(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
+        import akshare as ak
+
+        live_df = ak.spot_quotations_sge(symbol="Au99.99")
+        if live_df is None or live_df.empty:
+            raise ValueError("SGE 实时报价为空")
+
+        live_df = live_df.dropna(subset=["现价"]).copy()
+        prices = pd.to_numeric(live_df["现价"], errors="coerce").dropna().tolist()
+        if len(prices) < 2:
+            raise ValueError("SGE 实时报价有效点位不足")
+
+        times = [str(t)[:5] for t in live_df["时间"].tolist()[: len(prices)]]
+        raw_update = str(live_df["更新时间"].iloc[-1]) if "更新时间" in live_df.columns else ""
+        m = re.search(r"(\d{4})年(\d{2})月(\d{2})日", raw_update)
+        trade_date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else datetime.now().strftime("%Y-%m-%d")
+
+        prev_close = prices[0]
+        try:
+            hist_df = self._get_sge_hist_df()
+            if hist_df is not None and not hist_df.empty:
+                dates = pd.to_datetime(hist_df["date"]).dt.strftime("%Y-%m-%d")
+                prior = hist_df[dates < trade_date]
+                if not prior.empty:
+                    prev_close = float(prior.iloc[-1]["close"])
+                elif len(hist_df) >= 2:
+                    prev_close = float(hist_df.iloc[-2]["close"])
+        except Exception:
+            pass
+
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="SGE 上金所",
+            trade_date=trade_date,
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(prices),
+            low=min(prices),
+            points=points,
+        )
+
+    def _fetch_shfe_au0_intraday(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
+        import akshare as ak
+
+        df = ak.futures_zh_minute_sina(symbol="AU0", period="5")
+        if df is None or df.empty:
+            raise ValueError("Sina 沪金分钟线为空")
+        df = df.copy()
+        df["day"] = df["datetime"].astype(str).str[:10]
+        latest_day = df["day"].max()
+        day_df = df[df["day"] == latest_day]
+        prev_df = df[df["day"] < latest_day]
+        if len(day_df) < 2:
+            raise ValueError("Sina 沪金当日点位不足")
+
+        prices = pd.to_numeric(day_df["close"], errors="coerce").dropna().tolist()
+        highs = pd.to_numeric(day_df["high"], errors="coerce").dropna().tolist()
+        lows = pd.to_numeric(day_df["low"], errors="coerce").dropna().tolist()
+        times = day_df["datetime"].astype(str).str[11:16].tolist()
+        prev_close = float(prev_df.iloc[-1]["close"]) if not prev_df.empty else float(day_df.iloc[0]["open"])
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Sina 沪金",
+            trade_date=latest_day,
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(highs) if highs else max(prices),
+            low=min(lows) if lows else min(prices),
+            points=points,
+        )
+
+    def _fetch_us10y_recent_card(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
+        df = self._fetch_us10y_ak_daily(cfg)
+        if df is None or df.empty:
+            return None
+        df = df.tail(30).reset_index(drop=True)
+        prices = df["close"].astype(float).tolist()
+        avgs = df["close"].rolling(window=5, min_periods=1).mean().round(2).tolist()
+        points = _downsample_points(
+            [IndexSparkPoint(time=str(d), price=round(p, 2), avg=a) for d, p, a in zip(df["date"], prices, avgs)]
+        )
+        prev_close = float(prices[-2]) if len(prices) >= 2 else prices[0]
+        snap = self._build_card_snapshot(
+            cfg=cfg,
+            source="AkShare 国债",
+            trade_date=str(df.iloc[-1]["date"]),
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(prices),
+            low=min(prices),
+            points=points,
+        )
+        snap.sessionLabels = [str(df.iloc[0]["date"])[5:], str(df.iloc[len(df) // 2]["date"])[5:], str(df.iloc[-1]["date"])[5:]]
+        return snap
+
+    async def _fetch_cnn_fng_data(self, client: Optional[httpx.AsyncClient] = None) -> dict:
+        if "cnn_fng" in self._cnn_cache:
+            return self._cnn_cache["cnn_fng"]
+        url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+        if client is not None:
+            resp = await client.get(url, headers=CNN_HEADERS)
+        else:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as tmp:
+                resp = await tmp.get(url, headers=CNN_HEADERS)
+        resp.raise_for_status()
+        data = resp.json()
+        if not data or "fear_and_greed" not in data:
+            raise ValueError("CNN Fear & Greed 返回结构异常")
+        self._cnn_cache["cnn_fng"] = data
+        return data
+
+    def _fetch_cnn_fng_sync(self) -> dict:
+        if "cnn_fng" in self._cnn_cache:
+            return self._cnn_cache["cnn_fng"]
+        resp = httpx.get(
+            "https://production.dataviz.cnn.io/index/fearandgreed/graphdata",
+            headers=CNN_HEADERS,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not data or "fear_and_greed" not in data:
+            raise ValueError("CNN Fear & Greed 返回结构异常")
+        self._cnn_cache["cnn_fng"] = data
+        return data
+
+    async def _fetch_cnn_fng_card(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        data = await self._fetch_cnn_fng_data(client)
+        fg = data.get("fear_and_greed") or {}
+        hist = (data.get("fear_and_greed_historical") or {}).get("data") or []
+        if not hist:
+            raise ValueError("CNN Fear & Greed 历史序列为空")
+
+        recent = hist[-30:]
+        dates = [datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d") for pt in recent]
+        scores = [round(float(pt["y"]), 2) for pt in recent]
+        ma5 = pd.Series(scores).rolling(window=5, min_periods=1).mean().round(2).tolist()
+        points = _downsample_points(
+            [IndexSparkPoint(time=d, price=s, avg=a) for d, s, a in zip(dates, scores, ma5)]
+        )
+
+        latest_score = round(float(fg.get("score") or scores[-1]), 2)
+        prev_score = round(float(fg.get("previous_close") or (scores[-2] if len(scores) >= 2 else scores[0])), 2)
+        trade_date = str(fg.get("timestamp") or "")[:10] or dates[-1]
+        status_label = _fng_rating_cn(fg.get("rating"), latest_score)
+
+        snap = self._build_card_snapshot(
+            cfg=cfg,
+            source="CNN Fear & Greed",
+            trade_date=trade_date,
+            price=latest_score,
+            prev_close=prev_score,
+            high=max(scores),
+            low=min(scores),
+            points=points,
+            status_label=status_label,
+            fixed_range=[0.0, 100.0],
+        )
+        snap.sessionLabels = [dates[0][5:], "中性 50", dates[-1][5:]]
+        return snap
+
+    def _fetch_period_card(
+        self, cfg: IndexConfig, range_type: OverviewRange
+    ) -> IndexCardSnapshot:
+        end_dt = datetime.now()
+        lookback_days = 45 if range_type == "1m" else 380
+        start_dt = end_dt - timedelta(days=lookback_days)
+        try:
+            df, source = self.get_historical_bars(
+                symbol=cfg.symbol,
+                timeframe="1D",
+                start_date=start_dt.strftime("%Y-%m-%d"),
+                end_date=end_dt.strftime("%Y-%m-%d"),
+            )
+        except MarketDataUnavailableError as exc:
+            return IndexCardSnapshot(
+                symbol=cfg.symbol,
+                name=cfg.name,
+                market=cfg.market,
+                available=False,
+                unit=cfg.unit,
+                error=exc.reason,
+                sessionLabels=["—", "—", "—"],
+            )
+
+        if range_type == "1m" and len(df) > 22:
+            df = df.tail(22).reset_index(drop=True)
+
+        ma_window = 5 if range_type == "1m" else 20
+        df = df.copy()
+        df["ma"] = df["close"].rolling(window=ma_window, min_periods=1).mean()
+
+        points_all = [
+            IndexSparkPoint(
+                time=str(row["date"]),
+                price=round(float(row["close"]), 2),
+                avg=round(float(row["ma"]), 2),
+            )
+            for _, row in df.iterrows()
+        ]
+        prev_close = float(df.iloc[0]["open"])
+        latest_price = float(df.iloc[-1]["close"])
+        high_val = float(df["high"].max())
+        low_val = float(df["low"].min())
+        first_date = str(df.iloc[0]["date"])[5:]
+        mid_date = str(df.iloc[len(df) // 2]["date"])[5:]
+        last_date = str(df.iloc[-1]["date"])[5:]
+
+        status_label: Optional[str] = None
+        fixed_range: Optional[List[float]] = None
+        if cfg.symbol == "FNG":
+            status_label = _fng_rating_cn(None, latest_price)
+            fixed_range = [0.0, 100.0]
+        elif cfg.symbol == "VIX":
+            status_label = _vix_status_cn(latest_price)
+
+        snap = self._build_card_snapshot(
+            cfg=cfg,
+            source=source,
+            trade_date=str(df.iloc[-1]["date"]),
+            price=latest_price,
+            prev_close=prev_close,
+            high=high_val,
+            low=low_val,
+            points=_downsample_points(points_all),
+            status_label=status_label,
+            fixed_range=fixed_range,
+        )
+        snap.sessionLabels = [first_date, "中性 50" if cfg.symbol == "FNG" else mid_date, last_date]
+        return snap
 
     @staticmethod
+    def _build_card_snapshot(
+        cfg: IndexConfig,
+        source: str,
+        trade_date: str,
+        price: float,
+        prev_close: float,
+        high: float,
+        low: float,
+        points: List[IndexSparkPoint],
+        status_label: Optional[str] = None,
+        fixed_range: Optional[List[float]] = None,
+    ) -> IndexCardSnapshot:
+        change = price - prev_close
+        change_pct = (change / prev_close * 100.0) if prev_close else 0.0
+        amplitude = ((high - low) / prev_close * 100.0) if prev_close else 0.0
+        return IndexCardSnapshot(
+            symbol=cfg.symbol,
+            name=cfg.name,
+            market=cfg.market,
+            available=True,
+            source=source,
+            tradeDate=trade_date,
+            price=round(price, 2),
+            prevClose=round(prev_close, 2),
+            change=round(change, 2),
+            changePct=round(change_pct, 2),
+            high=round(high, 2),
+            low=round(low, 2),
+            amplitude=round(amplitude, 2),
+            unit=cfg.unit,
+            statusLabel=status_label,
+            fixedRange=fixed_range,
+            sessionLabels=list(cfg.session_labels),
+            points=points,
+        )
+
+    # ════════════════════════════════════════════════════════════════
+    # 2. 历史 K 线与回测数据源 (日线 / 周线 / 月线，严格无模拟降级)
+    # ════════════════════════════════════════════════════════════════
+
     def get_historical_bars(
+        self,
         symbol: str,
         timeframe: str,
         start_date: str,
         end_date: str,
-    ) -> pd.DataFrame:
-        """
-        获取指定时间范围的 K 线数据
-        返回 DataFrame: ['timestamp', 'date', 'open', 'high', 'low', 'close', 'volume']
-        """
+    ) -> Tuple[pd.DataFrame, str]:
+        cfg = self.resolve_config(symbol)
+        start_str, end_str = self._normalize_date_range(start_date, end_date)
+
+        df, source = self._get_daily_bars(cfg, start_str, end_str)
+        if df.empty:
+            raise MarketDataUnavailableError(
+                cfg.symbol, f"{cfg.name} 在 {start_str} ~ {end_str} 区间内暂无可用历史行情"
+            )
+
+        tf = (timeframe or "1D").upper()
+        if tf in ("1W", "1M"):
+            df = self._resample_bars(df, tf)
+            if df.empty:
+                raise MarketDataUnavailableError(cfg.symbol, f"{cfg.name} 在周期 {tf} 下无有效聚合数据")
+
+        return df, source
+
+    def _get_daily_bars(
+        self, cfg: IndexConfig, start_str: str, end_str: str
+    ) -> Tuple[pd.DataFrame, str]:
+        cache_key = f"daily_{cfg.symbol}_{start_str}_{end_str}"
+        if cache_key in self._daily_cache:
+            return self._daily_cache[cache_key]
+
+        errors: List[str] = []
+        if cfg.symbol == "SHGOLD":
+            fetchers = [
+                ("SGE 上金所", lambda: self._get_sge_hist_df()),
+                ("Sina 沪金", lambda: self._fetch_shfe_au0_daily()),
+            ]
+        elif cfg.symbol == "XAUUSD":
+            fetchers = [
+                ("Sina 伦敦金", lambda: self._fetch_foreign_xau_daily()),
+                ("Yahoo Gold", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+            ]
+        elif cfg.symbol == "US10Y":
+            fetchers = [
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+                ("AkShare 国债", lambda: self._fetch_us10y_ak_daily(cfg)),
+            ]
+        elif cfg.symbol == "VIX":
+            fetchers = [
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+            ]
+        elif cfg.symbol == "FNG":
+            fetchers = [
+                ("CNN Fear & Greed", lambda: self._fetch_cnn_fng_daily()),
+            ]
+        elif cfg.market == "CN":
+            fetchers = [
+                ("Tencent", lambda: self._fetch_cn_tx_daily(cfg, start_str, end_str)),
+                ("Eastmoney", lambda: self._fetch_cn_em_daily(cfg, start_str, end_str)),
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+            ]
+        elif cfg.market == "HK":
+            fetchers = [
+                ("Sina HK", lambda: self._fetch_hk_sina_daily(cfg, start_str, end_str)),
+                ("Eastmoney", lambda: self._fetch_hk_em_daily(cfg, start_str, end_str)),
+            ]
+        else:
+            fetchers = [
+                ("Sina US", lambda: self._fetch_us_sina_daily(cfg, start_str, end_str)),
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+            ]
+
+        for source_name, fn in fetchers:
+            try:
+                raw_df = fn()
+                if raw_df is not None and not raw_df.empty:
+                    clean_df = self._normalize_ohlcv_df(raw_df, start_str, end_str)
+                    if not clean_df.empty:
+                        result = (clean_df, source_name)
+                        self._daily_cache[cache_key] = result
+                        return result
+            except Exception as exc:
+                msg = f"{source_name}: {type(exc).__name__} - {str(exc)[:80]}"
+                logger.warning("Daily fetch failed [%s/%s]: %s", cfg.symbol, source_name, msg)
+                errors.append(msg)
+
+        raise MarketDataUnavailableError(
+            cfg.symbol,
+            f"未能从公开接口获取 {cfg.name}({cfg.symbol}) 的行情数据"
+            + (f" ({'; '.join(errors)})" if errors else ""),
+        )
+
+    def _get_sge_hist_df(self) -> Optional[pd.DataFrame]:
+        full_key = "full_sge_au9999"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.spot_hist_sge(symbol="Au99.99")
+        if df is not None and not df.empty:
+            self._daily_cache[full_key] = df
+        return df
+
+    def _fetch_shfe_au0_daily(self) -> Optional[pd.DataFrame]:
+        full_key = "full_shfe_au0"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.futures_zh_daily_sina(symbol="AU0")
+        if df is not None and not df.empty:
+            self._daily_cache[full_key] = df
+        return df
+
+    def _fetch_foreign_xau_daily(self) -> Optional[pd.DataFrame]:
+        full_key = "full_foreign_xau"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.futures_foreign_hist(symbol="XAU")
+        if df is not None and not df.empty:
+            self._daily_cache[full_key] = df
+        return df
+
+    def _fetch_us10y_ak_daily(self, cfg: IndexConfig) -> Optional[pd.DataFrame]:
+        full_key = "full_bond_us10y"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.bond_zh_us_rate(start_date="20180101")
+        if df is None or df.empty:
+            return None
+        col = next((c for c in df.columns if "美国" in c and "10" in c), None)
+        if not col:
+            return None
+        sub = df[["日期", col]].dropna().copy()
+        sub = sub.rename(columns={"日期": "date", col: "close"})
+        sub["open"] = sub["close"]
+        sub["high"] = sub["close"]
+        sub["low"] = sub["close"]
+        sub["volume"] = 0.0
+        self._daily_cache[full_key] = sub
+        return sub
+
+    def _fetch_cnn_fng_daily(self) -> Optional[pd.DataFrame]:
+        data = self._fetch_cnn_fng_sync()
+        hist = (data.get("fear_and_greed_historical") or {}).get("data") or []
+        if not hist:
+            return None
+        rows = []
+        for pt in hist:
+            val = round(float(pt["y"]), 2)
+            dt_str = datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+            rows.append({"date": dt_str, "open": val, "high": val, "low": val, "close": val, "volume": 0.0})
+        return pd.DataFrame(rows)
+
+    def _fetch_cn_tx_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.tx_code:
+            return None
+        import akshare as ak
+
+        df = ak.stock_zh_index_daily_tx(
+            symbol=cfg.tx_code,
+            start_date=start_str.replace("-", ""),
+            end_date=end_str.replace("-", ""),
+        )
+        if df is not None and not df.empty and "volume" not in df.columns:
+            df = df.rename(columns={"amount": "volume"})
+        return df
+
+    def _fetch_cn_em_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.tx_code:
+            return None
+        import akshare as ak
+
+        return ak.stock_zh_index_daily_em(
+            symbol=cfg.tx_code,
+            start_date=start_str.replace("-", ""),
+            end_date=end_str.replace("-", ""),
+        )
+
+    def _fetch_hk_sina_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.sina_hk:
+            return None
+        full_key = f"full_hk_sina_{cfg.sina_hk}"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.stock_hk_index_daily_sina(symbol=cfg.sina_hk)
+        if df is not None and not df.empty:
+            self._daily_cache[full_key] = df
+        return df
+
+    def _fetch_hk_em_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.sina_hk:
+            return None
+        import akshare as ak
+
+        return ak.stock_hk_index_daily_em(symbol=cfg.sina_hk)
+
+    def _fetch_us_sina_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.sina_us:
+            return None
+        full_key = f"full_us_sina_{cfg.sina_us}"
+        if full_key in self._daily_cache:
+            return self._daily_cache[full_key]
+        import akshare as ak
+
+        df = ak.index_us_stock_sina(symbol=cfg.sina_us)
+        if df is not None and not df.empty:
+            self._daily_cache[full_key] = df
+        return df
+
+    def _fetch_yf_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        if not cfg.yf_symbol:
+            return None
+        start_ts = int(datetime.strptime(start_str, "%Y-%m-%d").timestamp())
+        end_ts = int((datetime.strptime(end_str, "%Y-%m-%d") + timedelta(days=1)).timestamp())
+        resp = None
+        last_exc: Optional[Exception] = None
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            try:
+                r = httpx.get(
+                    f"https://{host}/v8/finance/chart/{cfg.yf_symbol}",
+                    params={"period1": start_ts, "period2": end_ts, "interval": "1d"},
+                    headers=YAHOO_HEADERS,
+                    timeout=10.0,
+                )
+                r.raise_for_status()
+                resp = r
+                break
+            except Exception as exc:
+                last_exc = exc
+        if resp is None:
+            raise last_exc or ValueError("Yahoo Finance 日线请求失败")
+
+        results = ((resp.json() or {}).get("chart") or {}).get("result") or []
+        if not results:
+            return None
+        node = results[0]
+        timestamps = node.get("timestamp") or []
+        quote = (node.get("indicators") or {}).get("quote", [{}])[0]
+        rows = []
+        for idx, ts in enumerate(timestamps):
+            o = quote.get("open", [None])[idx] if idx < len(quote.get("open", [])) else None
+            h = quote.get("high", [None])[idx] if idx < len(quote.get("high", [])) else None
+            l = quote.get("low", [None])[idx] if idx < len(quote.get("low", [])) else None
+            c = quote.get("close", [None])[idx] if idx < len(quote.get("close", [])) else None
+            v = quote.get("volume", [0])[idx] if idx < len(quote.get("volume", [])) else 0
+            if None in (o, h, l, c):
+                continue
+            rows.append(
+                {
+                    "date": datetime.fromtimestamp(int(ts), tz=NY_TZ).strftime("%Y-%m-%d"),
+                    "open": float(o),
+                    "high": float(h),
+                    "low": float(l),
+                    "close": float(c),
+                    "volume": float(v or 0),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    @staticmethod
+    def _normalize_date_range(start_date: str, end_date: str) -> Tuple[str, str]:
         try:
-            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
             end_dt = datetime.strptime(end_date, "%Y-%m-%d")
         except Exception:
             end_dt = datetime.now()
-            start_dt = end_dt - timedelta(days=365)
+        try:
+            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+        except Exception:
+            start_dt = end_dt - timedelta(days=730)
 
         if start_dt >= end_dt:
-            start_dt = end_dt - timedelta(days=180)
-
-        # 尝试通过 ccxt 拉取 Binance 公开真实数据（如无外网或超时自动平滑降级）
-        df = MarketDataService._try_fetch_ccxt(symbol, timeframe, start_dt, end_dt)
-        if df is not None and not df.empty:
-            return df
-
-        # 本地生成基于真实波动率的高仿真几何布朗运动 (GBM) 行情序列
-        return MarketDataService._generate_realistic_candles(symbol, timeframe, start_dt, end_dt)
+            start_dt = end_dt - timedelta(days=365)
+        return start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
 
     @staticmethod
-    def _try_fetch_ccxt(symbol: str, timeframe: str, start_dt: datetime, end_dt: datetime) -> Optional[pd.DataFrame]:
-        try:
-            import ccxt
-            exchange = ccxt.binance({
-                'enableRateLimit': True,
-                'timeout': 3000,
-            })
-            clean_symbol = symbol.replace('-', '/')
-            since = int(start_dt.timestamp() * 1000)
-            tf_map = {'15m': '15m', '1H': '1h', '4H': '4h', '1D': '1d'}
-            tf = tf_map.get(timeframe, '1d')
-            
-            ohlcv = exchange.fetch_ohlcv(clean_symbol, tf, since=since, limit=1000)
-            if not ohlcv or len(ohlcv) < 10:
-                return None
-            
-            df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-            df['date'] = pd.to_datetime(df['timestamp'], unit='ms').dt.strftime('%Y-%m-%d')
-            return df
-        except Exception:
-            return None
+    def _normalize_ohlcv_df(df: pd.DataFrame, start_str: str, end_str: str) -> pd.DataFrame:
+        work = df.copy()
+        col_alias = {
+            "日期": "date",
+            "开盘": "open",
+            "最高": "high",
+            "最低": "low",
+            "收盘": "close",
+            "最新价": "close",
+            "今开": "open",
+            "成交量": "volume",
+            "amount": "volume",
+        }
+        for src, dst in col_alias.items():
+            if src in work.columns and dst not in work.columns:
+                work = work.rename(columns={src: dst})
+
+        if "volume" not in work.columns:
+            work["volume"] = 0.0
+
+        required = ["date", "open", "high", "low", "close", "volume"]
+        missing = [c for c in required if c not in work.columns]
+        if missing:
+            raise ValueError(f"行情字段缺失: {missing}")
+
+        work = work[required].copy()
+        work["date"] = pd.to_datetime(work["date"]).dt.strftime("%Y-%m-%d")
+        for num_col in ("open", "high", "low", "close", "volume"):
+            work[num_col] = pd.to_numeric(work[num_col], errors="coerce")
+
+        work = work.dropna(subset=["date", "open", "high", "low", "close"])
+        work["volume"] = work["volume"].fillna(0.0)
+        work = work[(work["date"] >= start_str) & (work["date"] <= end_str)]
+        work = work.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+        work["timestamp"] = pd.to_datetime(work["date"]).astype("int64") // 10**6
+        return work[["timestamp", "date", "open", "high", "low", "close", "volume"]]
 
     @staticmethod
-    def _generate_realistic_candles(symbol: str, timeframe: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-        """生成高保真的资产行情 K 线（具有逼真趋势、跳跃和波动率聚集特征）"""
-        # 基准价格
-        base_price = 68000.0 if "BTC" in symbol.upper() else 3500.0 if "ETH" in symbol.upper() else 100.0
-        
-        # 计算时间步长与周期点数
-        total_days = max((end_dt - start_dt).days, 30)
-        freq = "1D"
-        if timeframe == "15m":
-            points = total_days * 96
-            dt_index = pd.date_range(start=start_dt, periods=points, freq="15min")
-        elif timeframe == "1H":
-            points = total_days * 24
-            dt_index = pd.date_range(start=start_dt, periods=points, freq="1h")
-        elif timeframe == "4H":
-            points = total_days * 6
-            dt_index = pd.date_range(start=start_dt, periods=points, freq="4h")
-        else:
-            points = total_days
-            dt_index = pd.date_range(start=start_dt, periods=points, freq="1D")
-
-        # 确定性伪随机种子，保证相同时间段回测结果一致可复现
-        seed = int(abs(hash(f"{symbol}_{timeframe}_{start_dt.strftime('%Y%m%d')}_{end_dt.strftime('%Y%m%d')}")) % (2**31 - 1))
-        rng = np.random.default_rng(seed)
-
-        # 随机游走收益率序列 (带有轻微正向漂移项与随机冲击)
-        mu = 0.0003
-        sigma = 0.022
-        returns = rng.normal(mu, sigma, size=len(dt_index))
-        
-        # 价格轨迹
-        price_path = base_price * np.exp(np.cumsum(returns))
-        
-        # 构造高开低收与成交量
-        noise_high = np.abs(rng.normal(0.008, 0.004, size=len(dt_index)))
-        noise_low = np.abs(rng.normal(0.008, 0.004, size=len(dt_index)))
-        
-        close = price_path
-        open_p = np.roll(close, 1)
-        open_p[0] = base_price
-        high = np.maximum(open_p, close) * (1 + noise_high)
-        low = np.minimum(open_p, close) * (1 - noise_low)
-        volume = rng.uniform(500, 3000, size=len(dt_index)) * (base_price / 50000.0)
-
-        df = pd.DataFrame({
-            'timestamp': dt_index.astype('int64') // 10**6,
-            'date': dt_index.strftime('%Y-%m-%d' if timeframe == '1D' else '%Y-%m-%d %H:%M'),
-            'open': np.round(open_p, 2),
-            'high': np.round(high, 2),
-            'low': np.round(low, 2),
-            'close': np.round(close, 2),
-            'volume': np.round(volume, 4),
-        })
-        return df
+    def _resample_bars(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+        work = df.copy()
+        work["dt"] = pd.to_datetime(work["date"])
+        work = work.set_index("dt")
+        rule = "W-FRI" if timeframe == "1W" else "ME"
+        agg = (
+            work.resample(rule)
+            .agg(
+                {
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }
+            )
+            .dropna(subset=["open", "high", "low", "close"])
+        )
+        agg = agg.reset_index()
+        agg["date"] = agg["dt"].dt.strftime("%Y-%m-%d")
+        agg["timestamp"] = agg["dt"].astype("int64") // 10**6
+        return agg[["timestamp", "date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
 market_data_service = MarketDataService()

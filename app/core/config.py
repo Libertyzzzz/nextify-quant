@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Nextify Quant Service"
-    VERSION: str = "1.0.0"
+    VERSION: str = "2.0.0"
     API_V1_STR: str = "/api/quant"
     
     # 允许的跨域来源
@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     PORT: int = 8000
     
     # 行情数据配置
-    DEFAULT_SYMBOL: str = "BTC-USDT"
+    DEFAULT_SYMBOL: str = "SH000300"
     DEFAULT_TIMEFRAME: str = "1D"
 
     class Config:
