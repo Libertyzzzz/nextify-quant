@@ -20,13 +20,19 @@ jobs:
           host: ${{ secrets.REMOTE_HOST }}
           username: ${{ secrets.REMOTE_USER }}
           password: ${{ secrets.SERVER_SSH_KEY }}
-          source: "main.py,requirements.txt,app/"
+          source: "main.py,requirements.txt,Dockerfile,.dockerignore,docker-compose.yml,app/"
           target: "/home/dust/app/nextify-quant"
 
-      - name: Restart Quant Backend
+      - name: Build & Restart Quant Backend
         uses: appleboy/ssh-action@master
         with:
           host: ${{ secrets.REMOTE_HOST }}
           username: ${{ secrets.REMOTE_USER }}
           password: ${{ secrets.SERVER_SSH_KEY }}
-          script: bash /home/dust/app/nextify-quant && docker compose up -d --build
+          script_stop: true
+          script: |
+            cd /home/dust/app/nextify-quant
+            docker compose up -d --build
+            docker image prune -f
+            sleep 3
+            curl -sf http://127.0.0.1:8000/health
