@@ -33,6 +33,11 @@ DEFAULT_HEADERS = {
 YAHOO_HEADERS = {
     "User-Agent": "Mozilla/5.0",
 }
+YAHOO_TIMEOUT = httpx.Timeout(connect=2.5, read=6.0, write=5.0, pool=5.0)
+SINA_HEADERS = {
+    **YAHOO_HEADERS,
+    "Referer": "https://finance.sina.com.cn",
+}
 EASTMONEY_HEADERS = {
     **DEFAULT_HEADERS,
     "Referer": "https://quote.eastmoney.com/",
@@ -396,9 +401,11 @@ class MarketDataService:
             providers = [
                 ("SGE 上金所", lambda c, k: asyncio.to_thread(self._fetch_sge_intraday, k)),
                 ("Sina 沪金", lambda c, k: asyncio.to_thread(self._fetch_shfe_au0_intraday, k)),
+                ("Sina AU0 直连", self._fetch_sina_au_direct_intraday),
             ]
         elif cfg.symbol == "XAUUSD":
             providers = [
+                ("Sina 伦敦金", self._fetch_sina_xau_intraday),
                 ("Eastmoney 伦敦金", self._fetch_em_trends),
                 ("Yahoo Gold", self._fetch_yf_intraday),
             ]
@@ -408,11 +415,12 @@ class MarketDataService:
             ]
         elif cfg.symbol == "US10Y":
             providers = [
-                ("Yahoo Finance", self._fetch_yf_intraday),
                 ("AkShare 十年期美债", lambda c, k: asyncio.to_thread(self._fetch_us10y_recent_card, k)),
+                ("Yahoo Finance", self._fetch_yf_intraday),
             ]
         elif cfg.symbol == "VIX":
             providers = [
+                ("CNN VIX", self._fetch_cnn_vix_card),
                 ("Yahoo Finance", self._fetch_yf_intraday),
             ]
         elif cfg.market in ("CN", "HK"):
@@ -422,9 +430,9 @@ class MarketDataService:
             ]
         else:
             providers = [
-                ("Yahoo Finance", self._fetch_yf_intraday),
                 ("Sina US", self._fetch_sina_us_intraday),
                 ("Eastmoney", self._fetch_em_trends),
+                ("Yahoo Finance", self._fetch_yf_intraday),
             ]
 
         for provider_name, fetcher in providers:
@@ -580,12 +588,15 @@ class MarketDataService:
                         f"https://{host}/v8/finance/chart/{cfg.yf_symbol}",
                         params={"range": "1d", "interval": "5m"},
                         headers=YAHOO_HEADERS,
+                        timeout=YAHOO_TIMEOUT,
                     )
                     r.raise_for_status()
                     resp = r
                     break
                 except Exception as exc:
                     last_exc = exc
+                    if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
+                        break
                     await asyncio.sleep(0.15)
             await asyncio.sleep(0.12)
 
@@ -713,16 +724,26 @@ class MarketDataService:
     def _fetch_sge_intraday(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
         import akshare as ak
 
-        live_df = ak.spot_quotations_sge(symbol="Au99.99")
+        # AkShare >= 1.20.44 将 spot_quotations_sge 更名为 spot_realtime_sge
+        fn = getattr(ak, "spot_realtime_sge", None) or getattr(ak, "spot_quotations_sge", None)
+        if fn is None:
+            raise AttributeError("AkShare 缺少 spot_realtime_sge / spot_quotations_sge")
+
+        live_df = fn(symbol="Au99.99")
         if live_df is None or live_df.empty:
             raise ValueError("SGE 实时报价为空")
 
-        live_df = live_df.dropna(subset=["现价"]).copy()
-        prices = pd.to_numeric(live_df["现价"], errors="coerce").dropna().tolist()
+        price_col = next((c for c in ("现价", "最新价", "price") if c in live_df.columns), None)
+        time_col = next((c for c in ("时间", "time") if c in live_df.columns), None)
+        if not price_col or not time_col:
+            raise ValueError(f"SGE 实时报价字段不匹配: {list(live_df.columns)}")
+
+        live_df = live_df.dropna(subset=[price_col]).copy()
+        prices = pd.to_numeric(live_df[price_col], errors="coerce").dropna().tolist()
         if len(prices) < 2:
             raise ValueError("SGE 实时报价有效点位不足")
 
-        times = [str(t)[:5] for t in live_df["时间"].tolist()[: len(prices)]]
+        times = [str(t)[:5] for t in live_df[time_col].tolist()[: len(prices)]]
         raw_update = str(live_df["更新时间"].iloc[-1]) if "更新时间" in live_df.columns else ""
         m = re.search(r"(\d{4})年(\d{2})月(\d{2})日", raw_update)
         trade_date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else datetime.now().strftime("%Y-%m-%d")
@@ -758,7 +779,12 @@ class MarketDataService:
     def _fetch_shfe_au0_intraday(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
         import akshare as ak
 
-        df = ak.futures_zh_minute_sina(symbol="AU0", period="5")
+        # AkShare >= 1.20.45 将 futures_zh_minute_sina 更名为 futures_zh_min_sina
+        fn = getattr(ak, "futures_zh_min_sina", None) or getattr(ak, "futures_zh_minute_sina", None)
+        if fn is None:
+            raise AttributeError("AkShare 缺少 futures_zh_min_sina / futures_zh_minute_sina")
+
+        df = fn(symbol="AU0", period="5")
         if df is None or df.empty:
             raise ValueError("Sina 沪金分钟线为空")
         df = df.copy()
@@ -788,6 +814,115 @@ class MarketDataService:
             low=min(lows) if lows else min(prices),
             points=points,
         )
+
+    async def _fetch_sina_au_direct_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        min_resp, hq_resp = await asyncio.gather(
+            client.get(
+                "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var_t=/InnerFuturesNewService.getFewMinLine",
+                params={"symbol": "AU0", "type": 5},
+                headers=SINA_HEADERS,
+            ),
+            client.get("https://hq.sinajs.cn/list=gds_AU9999", headers=SINA_HEADERS),
+        )
+        min_resp.raise_for_status()
+        text = min_resp.text
+        start_idx, end_idx = text.find("["), text.rfind("]")
+        if start_idx == -1 or end_idx == -1:
+            raise ValueError("Sina AU0 5m 解析失败")
+        bars = json.loads(text[start_idx : end_idx + 1])
+        if not bars:
+            raise ValueError("Sina AU0 5m 数据为空")
+
+        latest_day = str(bars[-1]["d"])[:10]
+        day_bars = [b for b in bars if str(b.get("d", "")).startswith(latest_day)]
+        prev_bars = [b for b in bars if str(b.get("d", ""))[:10] < latest_day]
+        if len(day_bars) < 2:
+            raise ValueError("Sina AU0 当日点数不足")
+
+        prices = [float(b["c"]) for b in day_bars]
+        highs = [float(b["h"]) for b in day_bars]
+        lows = [float(b["l"]) for b in day_bars]
+        times = [str(b["d"])[11:16] for b in day_bars]
+        prev_close = float(prev_bars[-1]["c"]) if prev_bars else float(day_bars[0]["o"])
+        latest_price = prices[-1]
+        high_val, low_val, trade_date = max(highs), min(lows), latest_day
+
+        if hq_resp.status_code == 200 and '"' in hq_resp.text:
+            hq_parts = hq_resp.text.split('"')[1].split(",")
+            if len(hq_parts) >= 13 and hq_parts[0] and hq_parts[7]:
+                try:
+                    latest_price = float(hq_parts[0])
+                    prev_close = float(hq_parts[7])
+                    high_val = float(hq_parts[4]) if hq_parts[4] else high_val
+                    low_val = float(hq_parts[5]) if hq_parts[5] else low_val
+                    trade_date = hq_parts[12] or trade_date
+                except ValueError:
+                    pass
+
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=t, price=round(p, 2), avg=a) for t, p, a in zip(times, prices, avgs)]
+        )
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Sina 沪金",
+            trade_date=trade_date,
+            price=latest_price,
+            prev_close=prev_close,
+            high=high_val,
+            low=low_val,
+            points=points,
+        )
+
+    async def _fetch_sina_xau_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        hq_resp, hist_df = await asyncio.gather(
+            client.get("https://hq.sinajs.cn/list=hf_XAU", headers=SINA_HEADERS),
+            asyncio.to_thread(self._fetch_foreign_xau_daily),
+        )
+        hq_resp.raise_for_status()
+        if '"' not in hq_resp.text:
+            raise ValueError("Sina 伦敦金报价为空")
+        parts = hq_resp.text.split('"')[1].split(",")
+        if len(parts) < 13 or not parts[0]:
+            raise ValueError("Sina 伦敦金字段解析失败")
+
+        live_price = float(parts[0])
+        live_high = float(parts[4]) if parts[4] else live_price
+        live_low = float(parts[5]) if parts[5] else live_price
+        prev_close = float(parts[7]) if parts[7] else live_price
+        trade_date = parts[12] or datetime.now().strftime("%Y-%m-%d")
+
+        if hist_df is not None and not hist_df.empty:
+            work = self._normalize_ohlcv_df(hist_df, "2020-01-01", "2099-12-31").tail(30).reset_index(drop=True)
+            dates = work["date"].tolist()
+            closes = work["close"].astype(float).tolist()
+            if dates and dates[-1] == trade_date:
+                closes[-1] = live_price
+            else:
+                dates.append(trade_date)
+                closes.append(live_price)
+            ma5 = pd.Series(closes).rolling(window=5, min_periods=1).mean().round(2).tolist()
+            points = _downsample_points(
+                [IndexSparkPoint(time=d, price=round(p, 2), avg=a) for d, p, a in zip(dates, closes, ma5)]
+            )
+            snap = self._build_card_snapshot(
+                cfg=cfg,
+                source="Sina 伦敦金",
+                trade_date=trade_date,
+                price=live_price,
+                prev_close=prev_close,
+                high=live_high,
+                low=live_low,
+                points=points,
+            )
+            snap.sessionLabels = [dates[0][5:], dates[len(dates) // 2][5:], "实时"]
+            return snap
+
+        raise ValueError("Sina 伦敦金历史序列为空")
 
     def _fetch_us10y_recent_card(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
         df = self._fetch_us10y_ak_daily(cfg)
@@ -879,6 +1014,45 @@ class MarketDataService:
             fixed_range=[0.0, 100.0],
         )
         snap.sessionLabels = [dates[0][5:], "中性 50", dates[-1][5:]]
+        return snap
+
+    async def _fetch_cnn_vix_card(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        data = await self._fetch_cnn_fng_data(client)
+        hist = (data.get("market_volatility_vix") or {}).get("data") or []
+        if not hist:
+            raise ValueError("CNN VIX 历史序列为空")
+
+        by_date: Dict[str, float] = {}
+        for pt in hist:
+            dt_str = datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+            by_date[dt_str] = round(float(pt["y"]), 2)
+
+        sorted_items = sorted(by_date.items())[-30:]
+        if len(sorted_items) < 2:
+            raise ValueError("CNN VIX 有效点数不足")
+
+        dates = [d for d, _ in sorted_items]
+        vals = [v for _, v in sorted_items]
+        ma5 = pd.Series(vals).rolling(window=5, min_periods=1).mean().round(2).tolist()
+        points = _downsample_points(
+            [IndexSparkPoint(time=d, price=v, avg=a) for d, v, a in zip(dates, vals, ma5)]
+        )
+        latest_val = vals[-1]
+        prev_val = vals[-2] if len(vals) >= 2 else vals[0]
+        snap = self._build_card_snapshot(
+            cfg=cfg,
+            source="CNN VIX",
+            trade_date=dates[-1],
+            price=latest_val,
+            prev_close=prev_val,
+            high=max(vals),
+            low=min(vals),
+            points=points,
+            status_label=_vix_status_cn(latest_val),
+        )
+        snap.sessionLabels = [dates[0][5:], dates[len(dates) // 2][5:], dates[-1][5:]]
         return snap
 
     def _fetch_period_card(
@@ -1036,11 +1210,12 @@ class MarketDataService:
             ]
         elif cfg.symbol == "US10Y":
             fetchers = [
-                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
                 ("AkShare 十年期美债", lambda: self._fetch_us10y_ak_daily(cfg)),
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
             ]
         elif cfg.symbol == "VIX":
             fetchers = [
+                ("CNN VIX", lambda: self._fetch_cnn_vix_daily()),
                 ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
             ]
         elif cfg.symbol == "FNG":
@@ -1110,10 +1285,32 @@ class MarketDataService:
         full_key = "full_foreign_xau"
         if full_key in self._daily_cache:
             return self._daily_cache[full_key]
-        import akshare as ak
+        try:
+            import akshare as ak
 
-        df = ak.futures_foreign_hist(symbol="XAU")
-        if df is not None and not df.empty:
+            df = ak.futures_foreign_hist(symbol="XAU")
+            if df is not None and not df.empty:
+                self._daily_cache[full_key] = df
+                return df
+        except Exception as exc:
+            logger.warning("AkShare futures_foreign_hist(XAU) failed: %s", exc)
+
+        resp = httpx.get(
+            "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var_t=/GlobalFuturesService.getGlobalFuturesDailyKLine",
+            params={"symbol": "XAU"},
+            headers=SINA_HEADERS,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        text = resp.text
+        start_idx, end_idx = text.find("["), text.rfind("]")
+        if start_idx == -1 or end_idx == -1:
+            return None
+        bars = json.loads(text[start_idx : end_idx + 1])
+        df = pd.DataFrame(bars).rename(
+            columns={"date": "date", "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume"}
+        )
+        if not df.empty:
             self._daily_cache[full_key] = df
         return df
 
@@ -1124,7 +1321,14 @@ class MarketDataService:
             return self._daily_cache[full_key]
         import akshare as ak
 
-        df = ak.bond_zh_us_rate(start_date="20180101")
+        # AkShare >= 1.20.41 将 bond_zh_us_rate 更名为 bond_zh_us_yield_em
+        fn = getattr(ak, "bond_zh_us_yield_em", None) or getattr(ak, "bond_zh_us_rate", None)
+        if fn is None:
+            raise AttributeError("AkShare 缺少 bond_zh_us_yield_em / bond_zh_us_rate")
+        try:
+            df = fn(start_date="20180101")
+        except TypeError:
+            df = fn()
         if df is None or df.empty:
             return None
         # 严格匹配美国 10 年期国债收益率列，避免误取中国国债收益率列
@@ -1152,6 +1356,21 @@ class MarketDataService:
             val = round(float(pt["y"]), 2)
             dt_str = datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
             rows.append({"date": dt_str, "open": val, "high": val, "low": val, "close": val, "volume": 0.0})
+        return pd.DataFrame(rows)
+
+    def _fetch_cnn_vix_daily(self) -> Optional[pd.DataFrame]:
+        data = self._fetch_cnn_fng_sync()
+        hist = (data.get("market_volatility_vix") or {}).get("data") or []
+        if not hist:
+            return None
+        by_date: Dict[str, float] = {}
+        for pt in hist:
+            dt_str = datetime.fromtimestamp(float(pt["x"]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+            by_date[dt_str] = round(float(pt["y"]), 2)
+        rows = [
+            {"date": dt, "open": val, "high": val, "low": val, "close": val, "volume": 0.0}
+            for dt, val in sorted(by_date.items())
+        ]
         return pd.DataFrame(rows)
 
     def _fetch_cn_tx_daily(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
@@ -1225,13 +1444,15 @@ class MarketDataService:
                     f"https://{host}/v8/finance/chart/{cfg.yf_symbol}",
                     params={"period1": start_ts, "period2": end_ts, "interval": "1d"},
                     headers=YAHOO_HEADERS,
-                    timeout=10.0,
+                    timeout=YAHOO_TIMEOUT,
                 )
                 r.raise_for_status()
                 resp = r
                 break
             except Exception as exc:
                 last_exc = exc
+                if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
+                    break
         if resp is None:
             raise last_exc or ValueError("Yahoo Finance 日线请求失败")
 

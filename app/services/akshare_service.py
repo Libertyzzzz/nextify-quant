@@ -319,7 +319,14 @@ class AkShareService:
         try:
             import akshare as ak
             self._rate_limit()
-            df = ak.bond_zh_us_rate(start_date="20240101")
+            fn = getattr(ak, "bond_zh_us_yield_em", None) or getattr(ak, "bond_zh_us_rate", None)
+            if fn is not None:
+                try:
+                    df = fn(start_date="20240101")
+                except TypeError:
+                    df = fn()
+            else:
+                df = None
             if df is not None and not df.empty:
                 cn_col = None
                 for col in df.columns:
