@@ -194,6 +194,16 @@ INDEX_CATALOG: List[IndexConfig] = [
         yf_symbol="GC=F",
     ),
     IndexConfig(
+        symbol="BTCUSD",
+        name="比特币 CME",
+        market="CRYPTO",
+        featured=True,
+        currency="USD",
+        unit="美元",
+        session_labels=("06:00", "14:00", "24:00"),
+        yf_symbol="BTC-USD",
+    ),
+    IndexConfig(
         symbol="FNG",
         name="贪婪指数 F&G",
         market="MACRO",
@@ -248,6 +258,10 @@ SYMBOL_ALIASES: Dict[str, str] = {
     "AU9999": "SHGOLD",
     "XAU": "XAUUSD",
     "GC=F": "XAUUSD",
+    "BTC": "BTCUSD",
+    "BTC-USD": "BTCUSD",
+    "BTCUSDT": "BTCUSD",
+    "BITCOIN": "BTCUSD",
     "^VIX": "VIX",
     "FEAR_GREED": "FNG",
     "GREED": "FNG",
@@ -411,6 +425,12 @@ class MarketDataService:
                 ("Sina 伦敦金", self._fetch_sina_xau_intraday),
                 ("Eastmoney 伦敦金", self._fetch_em_trends),
                 ("Yahoo Gold", self._fetch_yf_intraday),
+            ]
+        elif cfg.symbol == "BTCUSD":
+            providers = [
+                ("Sina CME 比特币", self._fetch_sina_btc_intraday),
+                ("Sina CME 日线", lambda c, k: asyncio.to_thread(self._fetch_period_card, k, "1m")),
+                ("Yahoo BTC", self._fetch_yf_intraday),
             ]
         elif cfg.symbol == "FNG":
             providers = [
@@ -950,6 +970,69 @@ class MarketDataService:
         snap.sessionLabels = [dates[0][5:], dates[len(dates) // 2][5:], "实时" if live_quote else dates[-1][5:]]
         return snap
 
+    async def _fetch_sina_btc_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        """获取 Sina CME 比特币期货实时分时行情（国内直连可用）"""
+        resp = await client.get(
+            "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var_t=/GlobalFuturesService.getGlobalFuturesMinLine",
+            params={"symbol": "BTC"},
+            headers=SINA_HEADERS,
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        text = resp.text
+        start_idx, end_idx = text.find("{"), text.rfind("}")
+        if start_idx == -1 or end_idx == -1:
+            raise ValueError("Sina CME 比特币分时响应格式异常")
+        obj = json.loads(text[start_idx : end_idx + 1])
+        rows = obj.get("minLine_1d") or []
+        if len(rows) < 2:
+            raise ValueError("Sina CME 比特币当日分时为空")
+
+        trade_date = datetime.now().strftime("%Y-%m-%d")
+        prev_close: Optional[float] = None
+        points_all: List[IndexSparkPoint] = []
+        prices: List[float] = []
+
+        for row in rows:
+            if not isinstance(row, list):
+                continue
+            try:
+                if len(row) >= 9:
+                    trade_date = str(row[0])[:10] or trade_date
+                    prev_close = float(row[1])
+                    t_str = str(row[4])[:5]
+                    p_val = float(row[5])
+                    avg_val = float(row[8]) if row[8] else p_val
+                elif len(row) >= 5:
+                    t_str = str(row[0])[:5]
+                    p_val = float(row[1])
+                    avg_val = float(row[4]) if row[4] else p_val
+                else:
+                    continue
+            except (TypeError, ValueError):
+                continue
+
+            if p_val <= 0:
+                continue
+            prices.append(p_val)
+            points_all.append(IndexSparkPoint(time=t_str, price=round(p_val, 2), avg=round(avg_val, 2)))
+
+        if len(prices) < 2:
+            raise ValueError("Sina CME 比特币有效分时点位不足")
+
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="Sina CME",
+            trade_date=trade_date,
+            price=prices[-1],
+            prev_close=prev_close if prev_close and prev_close > 0 else prices[0],
+            high=max(prices),
+            low=min(prices),
+            points=_downsample_points(points_all),
+        )
+
     def _fetch_us10y_recent_card(self, cfg: IndexConfig) -> Optional[IndexCardSnapshot]:
         df = self._fetch_us10y_ak_daily(cfg)
         if df is None or df.empty:
@@ -1234,6 +1317,11 @@ class MarketDataService:
                 ("Sina 伦敦金", lambda: self._fetch_foreign_xau_daily()),
                 ("Yahoo Gold", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
             ]
+        elif cfg.symbol == "BTCUSD":
+            fetchers = [
+                ("Sina CME 比特币", lambda: self._fetch_foreign_btc_daily()),
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
+            ]
         elif cfg.symbol == "US10Y":
             fetchers = [
                 ("AkShare 十年期美债", lambda: self._fetch_us10y_ak_daily(cfg)),
@@ -1334,14 +1422,14 @@ class MarketDataService:
             self._daily_cache[full_key] = df
         return df
 
-    def _fetch_foreign_xau_daily(self) -> Optional[pd.DataFrame]:
-        full_key = "full_foreign_xau"
+    def _fetch_sina_global_futures_daily(self, futures_symbol: str, full_key: str) -> Optional[pd.DataFrame]:
+        """读取 Sina 外盘期货日线行情并缓存（支持 XAU / BTC 等）"""
         if full_key in self._daily_cache:
             return self._daily_cache[full_key]
         try:
             resp = httpx.get(
                 "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var_t=/GlobalFuturesService.getGlobalFuturesDailyKLine",
-                params={"symbol": "XAU"},
+                params={"symbol": futures_symbol},
                 headers=SINA_HEADERS,
                 timeout=8.0,
             )
@@ -1357,14 +1445,20 @@ class MarketDataService:
                     self._daily_cache[full_key] = df
                     return df
         except Exception as exc:
-            logger.warning("Direct Sina XAU daily failed: %s", exc)
+            logger.warning("Direct Sina %s daily failed: %s", futures_symbol, exc)
 
         import akshare as ak
 
-        df = ak.futures_foreign_hist(symbol="XAU")
+        df = ak.futures_foreign_hist(symbol=futures_symbol)
         if df is not None and not df.empty:
             self._daily_cache[full_key] = df
         return df
+
+    def _fetch_foreign_xau_daily(self) -> Optional[pd.DataFrame]:
+        return self._fetch_sina_global_futures_daily("XAU", "full_foreign_xau")
+
+    def _fetch_foreign_btc_daily(self) -> Optional[pd.DataFrame]:
+        return self._fetch_sina_global_futures_daily("BTC", "full_foreign_btc")
 
     def _fetch_us10y_ak_daily(self, cfg: IndexConfig) -> Optional[pd.DataFrame]:
         """提取「美国国债收益率10年」（优先直连东财数据中心中美国债表，AkShare 兜底，非中国国债）"""
