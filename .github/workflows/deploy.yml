@@ -29,4 +29,4 @@ jobs:
           host: ${{ secrets.REMOTE_HOST }}
           username: ${{ secrets.REMOTE_USER }}
           password: ${{ secrets.SERVER_SSH_KEY }}
-         #  script: bash /home/dust/app/nextify-quant/restart.sh
+          script: bash /home/dust/app/nextify-quant && docker compose up -d --build

@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -9,7 +11,7 @@ from app.api.v1.swcs_router import router as swcs_router
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="Nextify Blog 量化实验室专业微服务后端 (FastAPI + 回测计算引擎)",
+    description="回测计算与指标观察",
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -48,4 +50,4 @@ async def health_check():
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=True)
+    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=os.getenv("UVICORN_RELOAD", "false").lower() == "true")

@@ -157,7 +157,7 @@ INDEX_CATALOG: List[IndexConfig] = [
     ),
     IndexConfig(
         symbol="US10Y",
-        name="美债10Y收益率",
+        name="十年期美债收益率",
         market="MACRO",
         featured=True,
         currency="USD",
@@ -409,7 +409,7 @@ class MarketDataService:
         elif cfg.symbol == "US10Y":
             providers = [
                 ("Yahoo Finance", self._fetch_yf_intraday),
-                ("AkShare 美债10Y", lambda c, k: asyncio.to_thread(self._fetch_us10y_recent_card, k)),
+                ("AkShare 十年期美债", lambda c, k: asyncio.to_thread(self._fetch_us10y_recent_card, k)),
             ]
         elif cfg.symbol == "VIX":
             providers = [
@@ -802,7 +802,7 @@ class MarketDataService:
         prev_close = float(prices[-2]) if len(prices) >= 2 else prices[0]
         snap = self._build_card_snapshot(
             cfg=cfg,
-            source="AkShare 国债",
+            source="AkShare 十年期美债",
             trade_date=str(df.iloc[-1]["date"]),
             price=prices[-1],
             prev_close=prev_close,
@@ -1037,7 +1037,7 @@ class MarketDataService:
         elif cfg.symbol == "US10Y":
             fetchers = [
                 ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
-                ("AkShare 国债", lambda: self._fetch_us10y_ak_daily(cfg)),
+                ("AkShare 十年期美债", lambda: self._fetch_us10y_ak_daily(cfg)),
             ]
         elif cfg.symbol == "VIX":
             fetchers = [
@@ -1118,6 +1118,7 @@ class MarketDataService:
         return df
 
     def _fetch_us10y_ak_daily(self, cfg: IndexConfig) -> Optional[pd.DataFrame]:
+        """从 AkShare 中美国债收益率对比表中提取「美国国债收益率10年」（非中国国债）"""
         full_key = "full_bond_us10y"
         if full_key in self._daily_cache:
             return self._daily_cache[full_key]
@@ -1126,11 +1127,14 @@ class MarketDataService:
         df = ak.bond_zh_us_rate(start_date="20180101")
         if df is None or df.empty:
             return None
+        # 严格匹配美国 10 年期国债收益率列，避免误取中国国债收益率列
         col = next((c for c in df.columns if "美国" in c and "10" in c), None)
         if not col:
             return None
         sub = df[["日期", col]].dropna().copy()
         sub = sub.rename(columns={"日期": "date", col: "close"})
+        sub["date"] = pd.to_datetime(sub["date"]).dt.strftime("%Y-%m-%d")
+        sub = sub.sort_values("date").reset_index(drop=True)
         sub["open"] = sub["close"]
         sub["high"] = sub["close"]
         sub["low"] = sub["close"]
