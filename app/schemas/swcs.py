@@ -192,3 +192,60 @@ class MarketOverview(BaseModel):
     erpSignal: str
     marketTemp: str = Field(description="市场温度: 冰点/偏冷/适中/偏热/过热")
     updatedAt: str
+
+
+# ════════════════════════════════════════════════
+# 个人资产配置与 SWCS 安睡方案
+# ════════════════════════════════════════════════
+
+RiskProfile = Literal["conservative", "balanced", "aggressive"]
+BucketKey = Literal["stock", "bond", "gold", "cash"]
+BucketAction = Literal["加仓", "减仓", "维持"]
+
+
+class SWCSAllocationPlanRequest(BaseModel):
+    totalAssets: float = Field(default=500000.0, ge=1000, description="当前总资产金额")
+    currentStock: float = Field(default=50.0, ge=0, le=100, description="当前股票比例%")
+    currentBond: float = Field(default=20.0, ge=0, le=100, description="当前债券比例%")
+    currentGold: float = Field(default=10.0, ge=0, le=100, description="当前黄金比例%")
+    currentCash: float = Field(default=20.0, ge=0, le=100, description="当前现金比例%")
+    riskProfile: RiskProfile = Field(default="balanced", description="风险偏好: conservative=稳健, balanced=均衡, aggressive=进取")
+
+
+class SWCSBucketPlan(BaseModel):
+    key: BucketKey
+    label: str
+    currentPct: float
+    targetPct: float
+    deltaPct: float
+    currentAmount: float
+    targetAmount: float
+    deltaAmount: float
+    action: BucketAction
+    instruments: List[str]
+    rationale: str
+
+
+class SWCSLiveSignals(BaseModel):
+    erp: float
+    csi300PE: float
+    cn10yYield: float
+    erpSignal: str
+    us10yYield: Optional[float] = None
+    fngScore: Optional[float] = None
+    fngLabel: Optional[str] = None
+    vixValue: Optional[float] = None
+    goldTrend: str = "中性"
+
+
+class SWCSAllocationPlanResponse(BaseModel):
+    sleepWellScore: int
+    riskStatus: str
+    headline: str
+    rebalanceNeeded: bool
+    totalAssets: float
+    riskProfile: RiskProfile
+    signals: SWCSLiveSignals
+    buckets: List[SWCSBucketPlan]
+    executionSteps: List[str]
+    updatedAt: str

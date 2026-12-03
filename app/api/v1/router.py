@@ -6,11 +6,13 @@ from app.schemas.quant import (
     BacktestRequest,
     IndexKLineResponse,
     OverviewRange,
+    PortfolioBacktestRequest,
     QuantStrategy,
     StrategySaveRequest,
     StandardResponse,
 )
 from app.engine.backtest_engine import backtest_engine
+from app.engine.portfolio_engine import portfolio_engine
 from app.services.market_data import MarketDataUnavailableError, market_data_service
 
 router = APIRouter(prefix="", tags=["量化回测与策略"])
@@ -32,13 +34,19 @@ DEFAULT_STRATEGIES: List[QuantStrategy] = [
         id=3,
         name="RSI 反转",
         type="rsi",
-        description="基于 RSI(14) 超卖超买区间识别情绪极端点，捕捉指数均值回归机会。",
+        description="基于 RSI(14) 上穿 32 右侧企稳确认买入，下穿 68 止盈离场。",
     ),
     QuantStrategy(
         id=4,
         name="自定义模型",
         type="custom",
         description="结合 MA12 趋势过滤与 RSI 动量阈值的多因子自适应组合策略。",
+    ),
+    QuantStrategy(
+        id=5,
+        name="情绪逆向定投",
+        type="sentiment-dca",
+        description="结合 CNN 贪婪指数(F&G)与 VIX 恐慌指数动态定投：极度恐惧 2× 加码，极度贪婪分批止盈。",
     ),
 ]
 
@@ -150,6 +158,18 @@ async def run_backtest(req: BacktestRequest):
         return StandardResponse(code=503, message=e.reason, data=None)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"回测计算异常: {str(e)}")
+
+
+@router.post("/portfolio/backtest", response_model=StandardResponse)
+async def run_portfolio_backtest(req: PortfolioBacktestRequest):
+    """执行跨市场多资产组合策略回测（动量轮动 / 全天候均衡 / 自定义股债金现）"""
+    try:
+        result = portfolio_engine.run(req)
+        return StandardResponse(code=200, message="组合回测执行成功", data=result.model_dump())
+    except MarketDataUnavailableError as e:
+        return StandardResponse(code=503, message=e.reason, data=None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"组合回测计算异常: {str(e)}")
 
 
 @router.post("/strategy", response_model=StandardResponse)

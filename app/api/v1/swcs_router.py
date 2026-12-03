@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.schemas.quant import StandardResponse
 from app.schemas.swcs import (
+    SWCSAllocationPlanRequest,
     SWCSBacktestRequest,
     ScreenRequest,
     MarketOverview,
@@ -11,6 +12,7 @@ from app.services.akshare_service import akshare_service
 from app.engine.erp_allocator import erp_allocator
 from app.engine.factor_screener import factor_screener
 from app.engine.swcs_engine import swcs_engine
+from app.engine.swcs_planner import swcs_planner
 import datetime
 
 router = APIRouter(tags=["SWCS 安睡复利系统"])
@@ -67,6 +69,18 @@ async def run_swcs_backtest(req: SWCSBacktestRequest):
         return StandardResponse(data=result.model_dump())
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"SWCS 回测异常: {str(e)}")
+
+
+@router.post("/allocation-plan", response_model=StandardResponse)
+async def generate_swcs_allocation_plan(req: SWCSAllocationPlanRequest):
+    """根据用户当前股/债/黄金/现金配置与实时宏观信号生成 SWCS 安睡方案"""
+    try:
+        result = swcs_planner.generate_plan(req)
+        return StandardResponse(code=200, message="SWCS 安睡配置方案生成成功", data=result.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"SWCS 方案生成异常: {str(e)}")
 
 
 @router.get("/market-overview", response_model=StandardResponse)
