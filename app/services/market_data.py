@@ -331,6 +331,7 @@ class MarketDataService:
     _daily_cache: TTLCache = TTLCache(maxsize=200, ttl=4 * 3600)
     _cnn_cache: TTLCache = TTLCache(maxsize=4, ttl=900)
     _overview_locks: Dict[Tuple[int, str], asyncio.Lock] = {}
+    _card_locks: Dict[Tuple[int, str, str], asyncio.Lock] = {}
     _yf_semaphores: Dict[int, asyncio.Semaphore] = {}
 
     @classmethod
@@ -340,6 +341,14 @@ class MarketDataService:
         if key not in cls._overview_locks:
             cls._overview_locks[key] = asyncio.Lock()
         return cls._overview_locks[key]
+
+    @classmethod
+    def _get_card_lock(cls, symbol: str, range_type: str) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        key = (loop_id, symbol, range_type)
+        if key not in cls._card_locks:
+            cls._card_locks[key] = asyncio.Lock()
+        return cls._card_locks[key]
 
     @classmethod
     def _get_yf_semaphore(cls) -> asyncio.Semaphore:
@@ -408,6 +417,83 @@ class MarketDataService:
             )
             cache[range_type] = response
             return response
+
+    def _evict_symbol_caches(self, cfg: IndexConfig) -> None:
+        """单标强制刷新时，仅失效该标的关联的日线/CNN 缓存，不影响其他标的。"""
+        daily_prefix = f"daily_{cfg.symbol}_"
+        for key in [k for k in list(self._daily_cache.keys()) if str(k).startswith(daily_prefix)]:
+            self._daily_cache.pop(key, None)
+
+        symbol_full_keys: Dict[str, Tuple[str, ...]] = {
+            "SHGOLD": ("full_sge_au9999", "full_shfe_au0"),
+            "XAUUSD": ("full_foreign_xau",),
+            "BTCUSD": ("full_foreign_btc",),
+            "US10Y": ("full_bond_us10y",),
+        }
+        for full_key in symbol_full_keys.get(cfg.symbol, ()):
+            self._daily_cache.pop(full_key, None)
+
+        if cfg.sina_hk:
+            self._daily_cache.pop(f"full_hk_sina_{cfg.sina_hk}", None)
+        if cfg.sina_us:
+            self._daily_cache.pop(f"full_us_sina_{cfg.sina_us}", None)
+        if cfg.symbol in ("FNG", "VIX"):
+            self._cnn_cache.pop("cnn_fng", None)
+
+    async def get_market_card(
+        self,
+        symbol: str,
+        range_type: OverviewRange = "1d",
+        force: bool = False,
+    ) -> Tuple[IndexCardSnapshot, str]:
+        """单标的卡片刷新：仅抓取指定标的并在概览缓存中原地更新。"""
+        cfg = self.resolve_config(symbol)
+        cache = self._intraday_overview_cache if range_type == "1d" else self._period_overview_cache
+
+        if not force and range_type in cache:
+            cached_overview = cache[range_type]
+            for item in cached_overview.indices:
+                if item.symbol == cfg.symbol:
+                    return item, cached_overview.updatedAt
+
+        lock = self._get_card_lock(cfg.symbol, range_type)
+        async with lock:
+            if not force and range_type in cache:
+                cached_overview = cache[range_type]
+                for item in cached_overview.indices:
+                    if item.symbol == cfg.symbol:
+                        return item, cached_overview.updatedAt
+
+            if force:
+                self._evict_symbol_caches(cfg)
+
+            if range_type == "1d":
+                async with httpx.AsyncClient(timeout=9.0, follow_redirects=True) as client:
+                    card = await self._fetch_intraday_card(client, cfg)
+            else:
+                card = await asyncio.to_thread(self._fetch_period_card, cfg, range_type)
+
+            updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if range_type in cache:
+                existing = cache[range_type]
+                replaced = False
+                new_indices: List[IndexCardSnapshot] = []
+                for item in existing.indices:
+                    if item.symbol == cfg.symbol:
+                        new_indices.append(card)
+                        replaced = True
+                    else:
+                        new_indices.append(item)
+                if not replaced:
+                    new_indices.append(card)
+                cache[range_type] = MarketOverviewResponse(
+                    range=existing.range,
+                    updatedAt=updated_at,
+                    indices=new_indices,
+                    unavailableSymbols=[c.symbol for c in new_indices if not c.available],
+                )
+
+            return card, updated_at
 
     async def _fetch_intraday_card(
         self, client: httpx.AsyncClient, cfg: IndexConfig

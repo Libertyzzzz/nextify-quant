@@ -70,6 +70,30 @@ async def get_markets_overview(
         raise HTTPException(status_code=500, detail=f"市场看板获取异常: {str(e)}")
 
 
+@router.get("/markets/card/{symbol}", response_model=StandardResponse)
+async def get_market_card(
+    symbol: str,
+    range: OverviewRange = Query(default="1d", description="视图周期: 1d=分时, 1m=近1月, 1y=近1年"),
+    force: bool = Query(default=True, description="是否强制刷新该标的缓存"),
+):
+    """单标的刷新：仅抓取指定资产卡片并原地回填看板缓存"""
+    try:
+        card, updated_at = await market_data_service.get_market_card(
+            symbol=symbol,
+            range_type=range,
+            force=force,
+        )
+        return StandardResponse(
+            code=200,
+            message="success",
+            data={"card": card.model_dump(), "updatedAt": updated_at},
+        )
+    except MarketDataUnavailableError as e:
+        return StandardResponse(code=404, message=str(e), data=None)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"单标的行情刷新异常: {str(e)}")
+
+
 @router.get("/kline/{symbol}", response_model=StandardResponse)
 async def get_index_kline(
     symbol: str,
