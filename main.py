@@ -7,6 +7,7 @@ import uvicorn
 from app.core.config import settings
 from app.api.v1.router import router as quant_router
 from app.api.v1.swcs_router import router as swcs_router
+from app.api.v1.xhs_router import router as xhs_router
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -32,6 +33,10 @@ app.include_router(quant_router, prefix="/quant")
 # 注册 SWCS 路由
 app.include_router(swcs_router, prefix="/api/quant/swcs")
 app.include_router(swcs_router, prefix="/quant/swcs")
+
+# 注册小红书破圈情绪指数路由
+app.include_router(xhs_router, prefix="/api/quant/xhs-index")
+app.include_router(xhs_router, prefix="/quant/xhs-index")
 
 
 @app.get("/")
