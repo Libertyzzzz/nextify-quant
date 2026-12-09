@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     DEFAULT_SYMBOL: str = "SH000300"
     DEFAULT_TIMEFRAME: str = "1D"
 
+    # Cloudflare 海外趋势中转 Worker (pulse.nextify.cn)
+    GLOBAL_PULSE_URL: str = "https://pulse.nextify.cn"
+    GLOBAL_PULSE_TOKEN: str = ""
+
     class Config:
         case_sensitive = True
 

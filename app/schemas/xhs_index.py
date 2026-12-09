@@ -32,11 +32,20 @@ class XhsDimensionBreakdown(BaseModel):
 
 
 class XhsHotTopic(BaseModel):
-    platform: Literal["微博热搜", "百度热搜", "头条热榜"]
+    platform: Literal[
+        "微博热搜",
+        "百度热搜",
+        "头条热榜",
+        "Google US",
+        "Google 财经",
+        "Hacker News",
+        "CoinGecko",
+    ]
     title: str
     matchedAsset: str
     rank: int
     polarity: XhsPolarity = "neutral"
+    region: Literal["CN", "GLOBAL"] = "CN"
 
 
 class XhsCheckinItem(BaseModel):

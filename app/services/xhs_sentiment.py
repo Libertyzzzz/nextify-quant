@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from cachetools import TTLCache
 
+from app.core.config import settings
 from app.schemas.xhs_index import (
     XhsAssetHeat,
     XhsCheckinCreateRequest,
@@ -64,23 +65,44 @@ TRACKED_ASSETS: List[Dict[str, Optional[str]]] = [
 ]
 
 ASSET_KEYWORDS: Dict[str, Tuple[str, ...]] = {
-    "GOLD": ("黄金", "金价", "金饰", "金条", "周大福", "囤金", "买金", "贵金属", "足金", "老铺黄金"),
-    "CRYPTO": ("比特币", "BTC", "以太坊", "虚拟币", "加密货币", "币圈", "爆仓", "数字货币"),
-    "US": ("纳斯达克", "纳指", "美股", "英伟达", "标普", "道指", "美联储", "华尔街", "科技股"),
-    "CN": ("A股", "大盘", "上证", "股市", "牛市", "基金", "开户", "券商", "涨停", "跌停", "散户", "科创板", "亏麻"),
-    "HK": ("港股", "恒生", "恒科", "中概股"),
+    "GOLD": (
+        "黄金", "金价", "金饰", "金条", "周大福", "囤金", "买金", "贵金属", "足金", "老铺黄金",
+        "GOLD", "XAU", "GOLD PRICE", "BULLION",
+    ),
+    "CRYPTO": (
+        "比特币", "BTC", "以太坊", "虚拟币", "加密货币", "币圈", "爆仓", "数字货币",
+        "BITCOIN", "CRYPTO", "ETHEREUM", "ETH", "SOLANA", "CRYPTOCURRENCY",
+    ),
+    "US": (
+        "纳斯达克", "纳指", "美股", "英伟达", "标普", "道指", "美联储", "华尔街", "科技股",
+        "NASDAQ", "S&P", "SP500", "NVIDIA", "NVDA", "WALL STREET", "FED", "FEDERAL RESERVE",
+        "DOW JONES", "TREASURY", "YIELD", "TESLA", "APPLE", "RATE CUT", "TARIFF",
+    ),
+    "CN": (
+        "A股", "大盘", "上证", "股市", "牛市", "基金", "开户", "券商", "涨停", "跌停", "散户", "科创板", "亏麻",
+        "CHINA STOCK", "CSI 300", "SHANGHAI",
+    ),
+    "HK": (
+        "港股", "恒生", "恒科", "中概股",
+        "HANG SENG", "HONG KONG STOCK", "ALIBABA", "TENCENT", "BABA",
+    ),
 }
 
 GENERIC_FINANCE_KEYWORDS: Tuple[str, ...] = (
     "理财", "定投", "股票", "炒股", "暴富", "晒收益", "翻倍", "梭哈", "踏空", "回本", "割肉", "解套",
+    "STOCK", "MARKET", "EARNINGS", "IPO", "ETF", "INFLATION", "INTEREST RATE", "BOND", "INVESTOR", "RALLY", "TRADING",
 )
 
 EUPHORIA_KEYWORDS: Tuple[str, ...] = (
     "新高", "暴涨", "大涨", "狂飙", "疯抢", "抢购", "排队", "牛市", "翻倍", "开户", "暴富", "涨停", "冲破", "突破",
+    "SURGE", "SURGES", "SURGING", "SOAR", "SOARS", "SOARING", "RALLY", "RALLIES", "RALLYING",
+    "RECORD HIGH", "ALL-TIME HIGH", "ATH", "BOOM", "BULL", "JUMP", "JUMPS", "GAIN", "GAINS", "HIGHEST", "BREAKOUT",
 )
 
 PANIC_KEYWORDS: Tuple[str, ...] = (
     "暴跌", "大跌", "崩盘", "跳水", "爆仓", "跌停", "亏麻", "腰斩", "割肉", "熔断", "血亏", "抛售",
+    "CRASH", "CRASHES", "PLUNGE", "PLUNGES", "PLUNGING", "TUMBLE", "TUMBLES", "SLUMP", "SLUMPS",
+    "DROP", "DROPS", "FALL", "FALLS", "SELLOFF", "SELL-OFF", "RECESSION", "PANIC", "LIQUIDATION", "TANKING",
 )
 
 
@@ -137,23 +159,37 @@ def _compute_rsi14(closes: pd.Series) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def _classify_headline(title: str) -> Tuple[Optional[str], XhsPolarity]:
+def _kw_match(title: str, upper_title: str, kw: str) -> bool:
+    if kw.isascii():
+        # 短英文词使用词边界匹配，避免把 FED / ETH / ATH 误匹配到无关单词内部
+        pattern = r"(?<![A-Z0-9])" + re.escape(kw.upper()) + r"(?![A-Z0-9])"
+        return re.search(pattern, upper_title) is not None
+    return kw in title
+
+
+def _classify_headline(title: str, default_asset: Optional[str] = None) -> Tuple[Optional[str], XhsPolarity]:
     matched_key: Optional[str] = None
     upper_title = title.upper()
     for asset_key, keywords in ASSET_KEYWORDS.items():
-        if any(kw.upper() in upper_title for kw in keywords):
+        if any(_kw_match(title, upper_title, kw) for kw in keywords):
             matched_key = asset_key
             break
-    if not matched_key and any(kw in title for kw in GENERIC_FINANCE_KEYWORDS):
+    if not matched_key and any(_kw_match(title, upper_title, kw) for kw in GENERIC_FINANCE_KEYWORDS):
         matched_key = "ALL"
+    if not matched_key and default_asset:
+        matched_key = default_asset
 
     if not matched_key:
         return None, "neutral"
 
-    if any(kw in title for kw in PANIC_KEYWORDS):
+    if any(_kw_match(title, upper_title, kw) for kw in PANIC_KEYWORDS):
         return matched_key, "panic"
-    if any(kw in title for kw in EUPHORIA_KEYWORDS):
+    if any(_kw_match(title, upper_title, kw) for kw in EUPHORIA_KEYWORDS):
         return matched_key, "euphoria"
+    if re.search(r"\+\d+(?:\.\d+)?%", upper_title):
+        return matched_key, "euphoria"
+    if re.search(r"-\d+(?:\.\d+)?%", upper_title):
+        return matched_key, "panic"
     return matched_key, "neutral"
 
 
@@ -468,10 +504,45 @@ class XhsSentimentService:
                 }
         return out
 
+    async def _fetch_overseas_pulse(
+        self, client: httpx.AsyncClient
+    ) -> Tuple[List[Tuple[str, str, int]], List[str]]:
+        """通过 Cloudflare Worker (pulse.nextify.cn) 聚合海外公开热搜与科技/加密趋势。"""
+        pulse_url = (settings.GLOBAL_PULSE_URL or "").strip()
+        if not pulse_url:
+            return [], []
+        headers = dict(DEFAULT_HEADERS)
+        if settings.GLOBAL_PULSE_TOKEN:
+            headers["X-Pulse-Token"] = settings.GLOBAL_PULSE_TOKEN
+        try:
+            r = await client.get(pulse_url, headers=headers, timeout=5.5)
+            r.raise_for_status()
+            payload = r.json() or {}
+            items = payload.get("items") or []
+            sources = [str(s) for s in (payload.get("sources") or []) if s]
+            rows: List[Tuple[str, str, int]] = []
+            allowed = {"Google US", "Google 财经", "Hacker News", "CoinGecko"}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                platform = str(item.get("platform") or "").strip()
+                title = str(item.get("title") or "").strip()
+                if platform not in allowed or not title:
+                    continue
+                try:
+                    rank = max(1, int(item.get("rank") or 1))
+                except (TypeError, ValueError):
+                    rank = 1
+                rows.append((platform, title, rank))
+            return rows, sources
+        except Exception as exc:
+            logger.warning("Overseas pulse fetch failed (%s): %s", pulse_url, exc)
+            return [], []
+
     async def _fetch_hot_searches(
         self, client: httpx.AsyncClient
     ) -> Tuple[List[XhsHotTopic], Dict[str, int], float, List[str]]:
-        """并发抓取百度/微博/头条公开热搜，捕捉大众破圈讨论度。"""
+        """并发抓取国内（百度/微博/头条）+ 海外中转（Google/HN/CoinGecko）公开热榜，捕捉双边破圈讨论度。"""
         sources_ok: List[str] = []
 
         async def _baidu() -> List[Tuple[str, int]]:
@@ -551,19 +622,24 @@ class XhsSentimentService:
                 logger.warning("Toutiao hot board failed: %s", exc)
                 return []
 
-        baidu_list, weibo_list, toutiao_list = await asyncio.gather(_baidu(), _weibo(), _toutiao())
+        baidu_list, weibo_list, toutiao_list, overseas_res = await asyncio.gather(
+            _baidu(), _weibo(), _toutiao(), self._fetch_overseas_pulse(client)
+        )
+        overseas_rows, overseas_sources = overseas_res
+        sources_ok.extend(overseas_sources)
 
-        matched_topics: List[XhsHotTopic] = []
+        cn_topics: List[XhsHotTopic] = []
+        global_topics: List[XhsHotTopic] = []
         seen_titles = set()
         asset_hits: Dict[str, int] = {k: 0 for k in ("US", "GOLD", "CRYPTO", "CN", "HK", "ALL")}
         buzz_points = 0.0
 
-        platform_batches: List[Tuple[Any, List[Tuple[str, int]]]] = [
+        cn_batches: List[Tuple[Any, List[Tuple[str, int]]]] = [
             ("微博热搜", weibo_list),
             ("百度热搜", baidu_list),
             ("头条热榜", toutiao_list),
         ]
-        for platform_name, rows in platform_batches:
+        for platform_name, rows in cn_batches:
             for title, rank in rows:
                 norm = title.strip()
                 if not norm or norm in seen_titles:
@@ -581,19 +657,59 @@ class XhsSentimentService:
                 else:
                     buzz_points += 8.5 * rank_weight
 
-                matched_topics.append(
+                cn_topics.append(
                     XhsHotTopic(
                         platform=platform_name,
                         title=norm[:64],
                         matchedAsset=ASSET_LABELS.get(asset_key, "全市场情绪"),
                         rank=rank,
                         polarity=polarity,
+                        region="CN",
                     )
                 )
 
-        matched_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
+        coingecko_kept = 0
+        for platform_name, title, rank in overseas_rows:
+            norm = title.strip()
+            if not norm or norm in seen_titles:
+                continue
+            if platform_name == "CoinGecko":
+                if coingecko_kept >= 2:
+                    continue
+                asset_key, polarity = _classify_headline(norm, default_asset="CRYPTO")
+                coingecko_kept += 1
+            else:
+                asset_key, polarity = _classify_headline(norm)
+            if not asset_key:
+                continue
+            seen_titles.add(norm)
+            asset_hits[asset_key] = asset_hits.get(asset_key, 0) + 1
+            rank_weight = 1.3 if rank <= 8 else 0.85
+            if polarity == "euphoria":
+                buzz_points += 10.0 * rank_weight
+            elif polarity == "panic":
+                buzz_points -= 3.0 * rank_weight
+            else:
+                buzz_points += 6.0 * rank_weight
+
+            global_topics.append(
+                XhsHotTopic(
+                    platform=platform_name,  # type: ignore[arg-type]
+                    title=norm[:72],
+                    matchedAsset=ASSET_LABELS.get(asset_key, "全市场情绪"),
+                    rank=rank,
+                    polarity=polarity,
+                    region="GLOBAL",
+                )
+            )
+
+        cn_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
+        global_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
+        merged_topics = cn_topics[:6] + global_topics[:6]
+        merged_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
+
         social_score = round(_clamp(28.0 + buzz_points, 12.0, 98.0), 1)
-        return matched_topics[:8], asset_hits, social_score, sources_ok
+        return merged_topics, asset_hits, social_score, sources_ok
 
     async def _fetch_global_sentiment(
         self, client: httpx.AsyncClient
@@ -740,11 +856,15 @@ class XhsSentimentService:
                 etf_detail = "ETF 净值接口暂不可用，已降级为中性权重"
 
             total_hits = len(hot_topics)
+            cn_hits = sum(1 for t in hot_topics if t.region == "CN")
+            global_hits = sum(1 for t in hot_topics if t.region == "GLOBAL")
             euphoria_hits = sum(1 for t in hot_topics if t.polarity == "euphoria")
             if total_hits > 0:
-                social_detail = f"微博/百度/头条实时命中 {total_hits} 条金融话题（其中狂热/新高类 {euphoria_hits} 条）"
+                social_detail = (
+                    f"实时命中 {total_hits} 条金融话题（国内 {cn_hits} / 海外 {global_hits}，狂热类 {euphoria_hits} 条）"
+                )
             else:
-                social_detail = "主流热搜暂未出现金融资产刷屏，大众关注度处于相对冷静期"
+                social_detail = "海内外主流热搜暂未出现金融资产刷屏，大众关注度处于冷静期"
 
             stretch_scores = [v["score"] for v in asset_stretches.values()]
             if stretch_scores:
