@@ -118,6 +118,15 @@ INDEX_CATALOG: List[IndexConfig] = [
         em_secid="1.000688",
     ),
     IndexConfig(
+        symbol="CSI930955",
+        name="红利低波100",
+        market="CN",
+        featured=True,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        em_secid="2.930955",
+    ),
+    IndexConfig(
         symbol="HSTECH",
         name="恒生科技",
         market="HK",
@@ -162,6 +171,15 @@ INDEX_CATALOG: List[IndexConfig] = [
         em_secid="100.SPX",
         sina_us=".INX",
         yf_symbol="^GSPC",
+    ),
+    IndexConfig(
+        symbol="VNINDEX",
+        name="越南胡志明",
+        market="VN",
+        featured=True,
+        currency="VND",
+        session_labels=("10:00", "12:30/14:00", "15:45"),
+        em_secid="100.VNINDEX",
     ),
     IndexConfig(
         symbol="US10Y",
@@ -243,7 +261,12 @@ SYMBOL_ALIASES: Dict[str, str] = {
     "000300": "SH000300",
     "000300.SS": "SH000300",
     "000688": "SH000688",
+    "930955": "CSI930955",
+    "H20955": "CSI930955",
     "000905": "SH000905",
+    "VN30": "VNINDEX",
+    "^VNINDEX": "VNINDEX",
+    "008763": "VNINDEX",
     "^HSTECH": "HSTECH",
     ".IXIC": "IXIC",
     "^IXIC": "IXIC",
@@ -531,6 +554,11 @@ class MarketDataService:
             providers = [
                 ("CNN VIX", self._fetch_cnn_vix_card),
                 ("Yahoo Finance", self._fetch_yf_intraday),
+            ]
+        elif cfg.symbol == "CSI930955" or cfg.market == "VN":
+            providers = [
+                ("Eastmoney", self._fetch_em_trends),
+                ("Eastmoney 日线", lambda c, k: asyncio.to_thread(self._fetch_period_card, k, "1m")),
             ]
         elif cfg.market in ("CN", "HK"):
             providers = [
@@ -1422,10 +1450,20 @@ class MarketDataService:
             fetchers = [
                 ("CNN Fear & Greed", lambda: self._fetch_cnn_fng_daily()),
             ]
+        elif cfg.symbol == "CSI930955":
+            fetchers = [
+                ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
+                ("中证指数官网", lambda: self._fetch_csindex_daily("930955", start_str, end_str)),
+            ]
+        elif cfg.market == "VN":
+            fetchers = [
+                ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
+            ]
         elif cfg.market == "CN":
             fetchers = [
                 ("Tencent 直连", lambda: self._fetch_tx_daily_direct(cfg, start_str, end_str)),
                 ("Tencent", lambda: self._fetch_cn_tx_daily(cfg, start_str, end_str)),
+                ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
                 ("Eastmoney", lambda: self._fetch_cn_em_daily(cfg, start_str, end_str)),
                 ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
             ]
@@ -1643,6 +1681,84 @@ class MarketDataService:
             for dt, val in sorted(by_date.items())
         ]
         return pd.DataFrame(rows)
+
+    def _fetch_em_kline_direct(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        """直连东方财富 push2his 日线 K 线接口（支持中证930955与海外VNINDEX等）。"""
+        if not cfg.em_secid:
+            return None
+        resp = httpx.get(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            params={
+                "secid": cfg.em_secid,
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57",
+                "klt": "101",
+                "fqt": "1",
+                "beg": start_str.replace("-", ""),
+                "end": end_str.replace("-", ""),
+                "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+            },
+            headers=EASTMONEY_HEADERS,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        klines = ((resp.json() or {}).get("data") or {}).get("klines") or []
+        if not klines:
+            return None
+        rows = []
+        for line in klines:
+            parts = str(line).split(",")
+            if len(parts) < 5:
+                continue
+            rows.append(
+                {
+                    "date": str(parts[0])[:10],
+                    "open": float(parts[1]),
+                    "close": float(parts[2]),
+                    "high": float(parts[3]),
+                    "low": float(parts[4]),
+                    "volume": float(parts[5]) if len(parts) > 5 and parts[5] else 0.0,
+                }
+            )
+        return pd.DataFrame(rows) if rows else None
+
+    def _fetch_csindex_daily(self, index_code: str, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        """中证指数官网官方表现接口兜底（如红利低波100 930955）。"""
+        resp = httpx.get(
+            "https://www.csindex.com.cn/csindex-home/perf/index-perf",
+            params={
+                "indexCode": index_code,
+                "startDate": start_str.replace("-", ""),
+                "endDate": end_str.replace("-", ""),
+            },
+            headers=YAHOO_HEADERS,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        items = (resp.json() or {}).get("data") or []
+        if not items:
+            return None
+        rows = []
+        for item in items:
+            close_val = item.get("close")
+            if close_val is None:
+                continue
+            c = float(close_val)
+            o = float(item.get("open")) if item.get("open") is not None else c
+            h = float(item.get("high")) if item.get("high") is not None else c
+            l = float(item.get("low")) if item.get("low") is not None else c
+            v = float(item.get("tradingVol") or 0.0)
+            rows.append(
+                {
+                    "date": str(item.get("tradeDate") or "")[:10],
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v,
+                }
+            )
+        return pd.DataFrame(rows) if rows else None
 
     def _fetch_tx_daily_direct(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
         """直连腾讯 fqkline 日线接口，统一覆盖 A股 / 恒生科技 / 美股指数（不依赖 AkShare 函数名）"""

@@ -7,7 +7,7 @@ StrategyType = Literal['ma-cross', 'momentum', 'rsi', 'sentiment-dca', 'custom']
 ExecutionMode = Literal['next_open', 'close']
 PortfolioStrategyType = Literal['momentum-rotation', 'all-weather', 'custom-allocation']
 TradeSide = Literal['BUY', 'SELL']
-MarketCode = Literal['CN', 'HK', 'US', 'GOLD', 'CRYPTO', 'MACRO']
+MarketCode = Literal['CN', 'HK', 'US', 'VN', 'GOLD', 'CRYPTO', 'MACRO']
 OverviewRange = Literal['1d', '1m', '1y']
 
 

@@ -11,7 +11,13 @@ from app.schemas.quant import (
     StrategySaveRequest,
     StandardResponse,
 )
+from app.schemas.fund_timing import (
+    FundTimingRequest,
+    PeakWindowMode,
+    TimingThresholdMode,
+)
 from app.engine.backtest_engine import backtest_engine
+from app.engine.fund_timing import fund_timing_engine
 from app.engine.portfolio_engine import portfolio_engine
 from app.services.market_data import MarketDataUnavailableError, market_data_service
 
@@ -217,3 +223,34 @@ async def get_symbols():
             "timeframes": ["1D", "1W", "1M"],
         },
     )
+
+
+@router.get("/fund-timing/overview", response_model=StandardResponse)
+async def get_fund_timing_overview(
+    mode: TimingThresholdMode = Query(default="adaptive", description="阈值模式: adaptive=波动率分档, strict=统一严格回撤"),
+    peak_window: PeakWindowMode = Query(default="smart_6_12m", description="高点窗口: smart_6_12m / 6m / 12m"),
+    strict_dd: float = Query(default=30.0, ge=5.0, le=70.0, description="strict 模式下的统一买入回撤百分比"),
+    force: bool = Query(default=False, description="是否强制刷新缓存"),
+):
+    """获取 8 大场外持仓基金赔率择时与买卖雷达分析"""
+    try:
+        req = FundTimingRequest(
+            mode=mode,
+            peakWindow=peak_window,
+            strictBuyDrawdownPct=strict_dd,
+            force=force,
+        )
+        result = await fund_timing_engine.analyze(req)
+        return StandardResponse(code=200, message="success", data=result.model_dump())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"场外基金择时分析异常: {str(e)}")
+
+
+@router.post("/fund-timing/analyze", response_model=StandardResponse)
+async def analyze_fund_timing(req: FundTimingRequest):
+    """结合自定义阈值与持仓盈亏分析 8 大场外基金买卖赔率"""
+    try:
+        result = await fund_timing_engine.analyze(req)
+        return StandardResponse(code=200, message="success", data=result.model_dump())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"场外基金择时分析异常: {str(e)}")
