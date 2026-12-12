@@ -24,6 +24,7 @@ from app.schemas.quant import (
 logger = logging.getLogger(__name__)
 
 NY_TZ = ZoneInfo("America/New_York")
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -41,6 +42,7 @@ SINA_HEADERS = {
 EASTMONEY_HEADERS = {
     **DEFAULT_HEADERS,
     "Referer": "https://quote.eastmoney.com/",
+    "Connection": "close",
 }
 CNN_HEADERS = {
     **DEFAULT_HEADERS,
@@ -555,10 +557,16 @@ class MarketDataService:
                 ("CNN VIX", self._fetch_cnn_vix_card),
                 ("Yahoo Finance", self._fetch_yf_intraday),
             ]
-        elif cfg.symbol == "CSI930955" or cfg.market == "VN":
+        elif cfg.symbol == "CSI930955":
             providers = [
                 ("Eastmoney", self._fetch_em_trends),
                 ("Eastmoney 日线", lambda c, k: asyncio.to_thread(self._fetch_period_card, k, "1m")),
+            ]
+        elif cfg.market == "VN":
+            providers = [
+                ("VNDirect", self._fetch_vndirect_intraday),
+                ("Eastmoney", self._fetch_em_trends),
+                ("VNDirect 日线", lambda c, k: asyncio.to_thread(self._fetch_period_card, k, "1m")),
             ]
         elif cfg.market in ("CN", "HK"):
             providers = [
@@ -577,6 +585,8 @@ class MarketDataService:
                 card = await fetcher(client, cfg)
                 if card and card.points:
                     return card
+                if card and card.error:
+                    errors.append(f"{provider_name}: {card.error[:80]}")
             except Exception as exc:
                 msg = f"{provider_name}: {type(exc).__name__} - {str(exc)[:80]}"
                 logger.warning("Intraday fetch failed [%s/%s]: %s", cfg.symbol, provider_name, msg)
@@ -1457,6 +1467,7 @@ class MarketDataService:
             ]
         elif cfg.market == "VN":
             fetchers = [
+                ("VNDirect", lambda: self._fetch_vndirect_daily("VNINDEX", start_str, end_str)),
                 ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
             ]
         elif cfg.market == "CN":
@@ -1681,6 +1692,117 @@ class MarketDataService:
             for dt, val in sorted(by_date.items())
         ]
         return pd.DataFrame(rows)
+
+    async def _fetch_vndirect_intraday(
+        self, client: httpx.AsyncClient, cfg: IndexConfig
+    ) -> Optional[IndexCardSnapshot]:
+        """拉取越南 VNDirect 5 分钟分时作为 VNINDEX 主源，绕开东财海外线路断连。"""
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        resp = await client.get(
+            "https://dchart-api.vndirect.com.vn/dchart/history",
+            params={
+                "resolution": "5",
+                "symbol": "VNINDEX",
+                "from": now_ts - 5 * 86400,
+                "to": now_ts,
+            },
+            headers=YAHOO_HEADERS,
+            timeout=6.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        if payload.get("s") != "ok":
+            raise ValueError(f"VNDirect 返回异常状态: {payload.get('s')}")
+        ts_list = payload.get("t") or []
+        closes = payload.get("c") or []
+        opens = payload.get("o") or []
+        highs = payload.get("h") or []
+        lows = payload.get("l") or []
+        if len(ts_list) < 2 or len(closes) < 2:
+            raise ValueError("VNDirect 5分钟数据为空")
+
+        day_bars: List[Tuple[str, str, float, float, float, float]] = []
+        for idx, ts in enumerate(ts_list):
+            if idx >= len(closes) or closes[idx] is None:
+                continue
+            dt_vn = datetime.fromtimestamp(int(ts), tz=VN_TZ)
+            c_val = float(closes[idx])
+            o_val = float(opens[idx]) if idx < len(opens) and opens[idx] is not None else c_val
+            h_val = float(highs[idx]) if idx < len(highs) and highs[idx] is not None else c_val
+            l_val = float(lows[idx]) if idx < len(lows) and lows[idx] is not None else c_val
+            day_bars.append((dt_vn.strftime("%Y-%m-%d"), dt_vn.strftime("%H:%M"), o_val, h_val, l_val, c_val))
+
+        if len(day_bars) < 2:
+            raise ValueError("VNDirect 有效分时点数不足")
+
+        latest_day = day_bars[-1][0]
+        cur_bars = [b for b in day_bars if b[0] == latest_day]
+        prev_bars = [b for b in day_bars if b[0] < latest_day]
+        if len(cur_bars) < 2:
+            raise ValueError("VNDirect 最新交易日分时点数不足")
+
+        prices = [b[5] for b in cur_bars]
+        avgs = _running_mean(prices)
+        points = _downsample_points(
+            [IndexSparkPoint(time=b[1], price=round(b[5], 2), avg=a) for b, a in zip(cur_bars, avgs)]
+        )
+        prev_close = prev_bars[-1][5] if prev_bars else cur_bars[0][2]
+        return self._build_card_snapshot(
+            cfg=cfg,
+            source="VNDirect",
+            trade_date=latest_day,
+            price=prices[-1],
+            prev_close=prev_close,
+            high=max(b[3] for b in cur_bars),
+            low=min(b[4] for b in cur_bars),
+            points=points,
+        )
+
+    def _fetch_vndirect_daily(self, symbol: str, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
+        """拉取 VNDirect 日线 K 线数据（TradingView UDF 格式）。"""
+        start_ts = int(datetime.strptime(start_str, "%Y-%m-%d").replace(tzinfo=VN_TZ).timestamp())
+        end_ts = int((datetime.strptime(end_str, "%Y-%m-%d") + timedelta(days=1)).replace(tzinfo=VN_TZ).timestamp())
+        resp = httpx.get(
+            "https://dchart-api.vndirect.com.vn/dchart/history",
+            params={
+                "resolution": "D",
+                "symbol": symbol,
+                "from": start_ts,
+                "to": end_ts,
+            },
+            headers=YAHOO_HEADERS,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        if payload.get("s") != "ok":
+            return None
+        ts_list = payload.get("t") or []
+        opens = payload.get("o") or []
+        highs = payload.get("h") or []
+        lows = payload.get("l") or []
+        closes = payload.get("c") or []
+        vols = payload.get("v") or []
+        rows = []
+        for idx, ts in enumerate(ts_list):
+            if idx >= len(closes) or closes[idx] is None:
+                continue
+            c_val = float(closes[idx])
+            o_val = float(opens[idx]) if idx < len(opens) and opens[idx] is not None else c_val
+            h_val = float(highs[idx]) if idx < len(highs) and highs[idx] is not None else c_val
+            l_val = float(lows[idx]) if idx < len(lows) and lows[idx] is not None else c_val
+            v_val = float(vols[idx]) if idx < len(vols) and vols[idx] is not None else 0.0
+            rows.append(
+                {
+                    "date": datetime.fromtimestamp(int(ts), tz=VN_TZ).strftime("%Y-%m-%d"),
+                    "open": o_val,
+                    "high": h_val,
+                    "low": l_val,
+                    "close": c_val,
+                    "volume": v_val,
+                }
+            )
+        return pd.DataFrame(rows) if rows else None
 
     def _fetch_em_kline_direct(self, cfg: IndexConfig, start_str: str, end_str: str) -> Optional[pd.DataFrame]:
         """直连东方财富 push2his 日线 K 线接口（支持中证930955与海外VNINDEX等）。"""
