@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     GLOBAL_PULSE_URL: str = "https://pulse.nextify.cn"
     GLOBAL_PULSE_TOKEN: str = ""
 
+    # 可选 Gemini 政策一句话提炼（通过用户反代 Worker，无 Key 时自动降级规则标签）
+    GEMINI_API_URL: str = "https://gemini.nextify.cn"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
     class Config:
         case_sensitive = True
 

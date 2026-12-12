@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from cachetools import TTLCache
 
+from app.engine.indicators import calculate_fund_risk_sizing
 from app.schemas.fund_timing import (
     FundSignalLevel,
     FundTimingItem,
@@ -14,10 +16,14 @@ from app.schemas.fund_timing import (
     FundTimingResponse,
     FundTimingSummary,
     FundUserOverride,
+    OpportunityItem,
+    OpportunityRadarPayload,
     PeakWindowMode,
+    PolicyHeadline,
     VolatilityTier,
 )
 from app.services.market_data import market_data_service
+from app.services.policy_radar import policy_radar_service
 from app.services.xhs_sentiment import xhs_sentiment_service
 
 logger = logging.getLogger(__name__)
@@ -137,6 +143,153 @@ FUND_UNIVERSE: List[Dict[str, Any]] = [
     },
 ]
 
+DISCOVERY_UNIVERSE: List[Dict[str, Any]] = [
+    {
+        "fundKey": "DISC_SEMI",
+        "name": "半导体芯片",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSISEMI",
+        "benchmarkName": "中证半导体",
+        "referenceHint": "主流联接：芯片ETF联接 / 半导体材料",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 26.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+    {
+        "fundKey": "DISC_MED",
+        "name": "医疗创新药",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSIMED",
+        "benchmarkName": "中证医疗",
+        "referenceHint": "主流联接：中证医疗 / 创新药联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 24.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+    {
+        "fundKey": "DISC_CONS",
+        "name": "中证消费",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSICONS",
+        "benchmarkName": "中证消费",
+        "referenceHint": "主流联接：中证主要消费ETF联接",
+        "volatilityTier": "medium",
+        "adaptiveBuyDrawdownPct": 18.0,
+        "adaptiveProfitMinPct": 25.0,
+        "adaptiveProfitMaxPct": 40.0,
+    },
+    {
+        "fundKey": "DISC_NEW",
+        "name": "新能源风光储",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSINEW",
+        "benchmarkName": "中证新能源",
+        "referenceHint": "主流联接：新能源车 / 光伏联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 26.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+    {
+        "fundKey": "DISC_SECUR",
+        "name": "证券公司",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSISECUR",
+        "benchmarkName": "中证证券",
+        "referenceHint": "主流联接：证券公司ETF联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 24.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 45.0,
+    },
+    {
+        "fundKey": "DISC_DEF",
+        "name": "国防军工",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSIDEF",
+        "benchmarkName": "中证军工",
+        "referenceHint": "主流联接：军工ETF联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 24.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 45.0,
+    },
+    {
+        "fundKey": "DISC_AI",
+        "name": "人工智能 AI",
+        "category": "A股赛道",
+        "benchmarkSymbol": "CSIAI",
+        "benchmarkName": "中证人工智能",
+        "referenceHint": "主流联接：CS人工智能ETF联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 26.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+    {
+        "fundKey": "DISC_CHINEXT",
+        "name": "创业板指",
+        "category": "A股宽基",
+        "benchmarkSymbol": "SZ399006",
+        "benchmarkName": "创业板指",
+        "referenceHint": "主流联接：创业板ETF联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 24.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+    {
+        "fundKey": "DISC_CSI500",
+        "name": "中证500",
+        "category": "A股宽基",
+        "benchmarkSymbol": "SH000905",
+        "benchmarkName": "中证500",
+        "referenceHint": "主流联接：中证500ETF联接 / 指数增强",
+        "volatilityTier": "medium",
+        "adaptiveBuyDrawdownPct": 18.0,
+        "adaptiveProfitMinPct": 25.0,
+        "adaptiveProfitMaxPct": 40.0,
+    },
+    {
+        "fundKey": "DISC_N225",
+        "name": "日经225",
+        "category": "海外宽基",
+        "benchmarkSymbol": "N225",
+        "benchmarkName": "日经225",
+        "referenceHint": "主流QDII：日经225ETF联接",
+        "volatilityTier": "medium",
+        "adaptiveBuyDrawdownPct": 16.0,
+        "adaptiveProfitMinPct": 25.0,
+        "adaptiveProfitMaxPct": 40.0,
+    },
+    {
+        "fundKey": "DISC_DAX",
+        "name": "德国DAX30",
+        "category": "海外宽基",
+        "benchmarkSymbol": "GDAXI",
+        "benchmarkName": "德国DAX30",
+        "referenceHint": "主流QDII：德国DAX30 ETF联接",
+        "volatilityTier": "medium",
+        "adaptiveBuyDrawdownPct": 15.0,
+        "adaptiveProfitMinPct": 25.0,
+        "adaptiveProfitMaxPct": 40.0,
+    },
+    {
+        "fundKey": "DISC_METAL",
+        "name": "有色金属",
+        "category": "资源周期",
+        "benchmarkSymbol": "CSIMETAL",
+        "benchmarkName": "有色金属",
+        "referenceHint": "主流联接：有色金属ETF联接",
+        "volatilityTier": "high",
+        "adaptiveBuyDrawdownPct": 22.0,
+        "adaptiveProfitMinPct": 30.0,
+        "adaptiveProfitMaxPct": 50.0,
+    },
+]
+
 SIGNAL_LABELS: Dict[FundSignalLevel, str] = {
     "strong_buy": "高赔率买入",
     "accumulate": "左侧分批潜伏",
@@ -220,7 +373,9 @@ def _build_personal_advice(
 
 
 class FundTimingEngine:
-    """8 大持仓场外基金赔率择时与买卖雷达引擎"""
+    """8 大持仓场外基金 + 12 扩展赛道赔率择时与政策机会雷达引擎"""
+
+    _discovery_cache: TTLCache = TTLCache(maxsize=8, ttl=900)
 
     def _get_cached_sentiment_map(self) -> Dict[str, Dict[str, Any]]:
         """非阻塞读取小红书破圈指数缓存，补充 ETF 溢价与过热提示（不强依赖请求）。"""
@@ -472,6 +627,11 @@ class FundTimingEngine:
             buy_thresh=buy_thresh,
         )
 
+        suggested_max_pos, monthly_cvar95 = calculate_fund_risk_sizing(
+            upside_pct=upside_to_peak,
+            max_tol_dd_pct=max_tol_dd,
+            daily_returns=rets,
+        )
         sparkline = [round(float(v), 2) for v in closes.tail(45).tolist()]
 
         return FundTimingItem(
@@ -520,8 +680,133 @@ class FundTimingEngine:
             rationale=rationale,
             holdingReturnPct=round(holding_ret, 2) if holding_ret is not None else None,
             personalAdvice=personal_advice,
+            suggestedMaxPositionPct=suggested_max_pos,
+            monthlyCvar95Pct=monthly_cvar95,
             sparkline=sparkline,
         )
+
+    async def _build_opportunity_radar(
+        self,
+        req: FundTimingRequest,
+        sentiment_map: Dict[str, Dict[str, Any]],
+        start_str: str,
+        end_str: str,
+    ) -> OpportunityRadarPayload:
+        cache_key = (req.mode, req.peakWindow, round(req.strictBuyDrawdownPct, 1))
+        if not req.force and cache_key in self._discovery_cache:
+            return self._discovery_cache[cache_key]
+
+        news_task = policy_radar_service.fetch_news(force=req.force)
+        eval_tasks = [
+            asyncio.to_thread(
+                self._evaluate_fund,
+                cfg_item,
+                req,
+                None,
+                sentiment_map,
+                start_str,
+                end_str,
+            )
+            for cfg_item in DISCOVERY_UNIVERSE
+        ]
+        (news_items, news_sources), raw_items = await asyncio.gather(
+            news_task, asyncio.gather(*eval_tasks)
+        )
+        policy_map = policy_radar_service.match_sectors(news_items)
+        cfg_lookup = {str(c["fundKey"]): c for c in DISCOVERY_UNIVERSE}
+
+        candidates: List[OpportunityItem] = []
+        qualified: List[Tuple[bool, OpportunityItem]] = []
+
+        for item in raw_items:
+            p_info = policy_map.get(item.fundKey, {})
+            tone = p_info.get("policyTone", "neutral")
+            tag = str(p_info.get("policyTag") or "暂无强政策催化")
+            headlines = [
+                PolicyHeadline(title=h["title"], source=h["source"], time=h.get("time", ""))
+                for h in p_info.get("policyHeadlines", [])
+            ]
+            bonus = float(p_info.get("policyBonus") or 0.0)
+            is_knife = "急跌" in item.stabilizingStatus
+            opp_score = round(_clamp(item.oddsScore + bonus - (12.0 if is_knife else 0.0), 0.0, 100.0), 1)
+
+            opp_item = OpportunityItem(
+                fundKey=item.fundKey,
+                name=item.name,
+                category=item.category,
+                benchmarkSymbol=item.benchmarkSymbol,
+                benchmarkName=item.benchmarkName,
+                referenceHint=str(cfg_lookup.get(item.fundKey, {}).get("referenceHint") or ""),
+                volatilityTier=item.volatilityTier,
+                available=item.available,
+                currentPrice=item.currentPrice,
+                drawdownFromPeakPct=item.drawdownFromPeakPct,
+                upsideToPeakPct=item.upsideToPeakPct,
+                reboundFromTroughPct=item.reboundFromTroughPct,
+                buyDrawdownThresholdPct=item.buyDrawdownThresholdPct,
+                peakSourceWindow=item.peakSourceWindow,
+                ma20DistPct=item.ma20DistPct,
+                rsi14=item.rsi14,
+                percentile1y=item.percentile1y,
+                oddsScore=item.oddsScore,
+                opportunityScore=opp_score,
+                suggestedMaxPositionPct=item.suggestedMaxPositionPct,
+                monthlyCvar95Pct=item.monthlyCvar95Pct,
+                signal=item.signal,
+                signalLabel=item.signalLabel,
+                stabilizingStatus=item.stabilizingStatus,
+                actionHint=item.actionHint,
+                policyTone=tone,  # type: ignore[arg-type]
+                policyTag=tag,
+                policyHeadlines=headlines,
+                sparkline=item.sparkline,
+            )
+            candidates.append(opp_item)
+
+            if item.available and (
+                item.signal in ("strong_buy", "accumulate")
+                or (item.drawdownProgressPct >= 65.0 and tone == "bullish")
+            ):
+                qualified.append((not is_knife, opp_item))
+
+        candidates.sort(key=lambda x: (x.available, x.opportunityScore), reverse=True)
+        qualified.sort(key=lambda pair: (pair[0], pair[1].opportunityScore), reverse=True)
+        top_picks = [pair[1] for pair in qualified[:3]]
+
+        ai_enhanced = False
+        if top_picks:
+            pick_dicts = [
+                {
+                    "fundKey": p.fundKey,
+                    "name": p.name,
+                    "drawdownFromPeakPct": p.drawdownFromPeakPct,
+                    "upsideToPeakPct": p.upsideToPeakPct,
+                    "policyHeadlines": [h.model_dump() for h in p.policyHeadlines],
+                }
+                for p in top_picks
+            ]
+            ai_map, ai_enhanced = await policy_radar_service.enrich_top_picks_with_gemini(pick_dicts)
+            if ai_map:
+                for p in top_picks:
+                    if p.fundKey in ai_map:
+                        p.aiReason = ai_map[p.fundKey]
+
+        empty_hint = None
+        if not top_picks:
+            empty_hint = "今日持仓外暂无同时满足高赔率与企稳条件的显著机会，守好现有 8 只持仓节奏"
+
+        payload = OpportunityRadarPayload(
+            topPicks=top_picks,
+            allCandidates=candidates,
+            qualifiedCount=len(qualified),
+            newsCount=len(news_items),
+            newsSources=news_sources,
+            aiEnhanced=ai_enhanced,
+            emptyHint=empty_hint,
+            updatedAt=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        self._discovery_cache[cache_key] = payload
+        return payload
 
     async def analyze(self, req: FundTimingRequest) -> FundTimingResponse:
         end_dt = datetime.now()
@@ -546,7 +831,11 @@ class FundTimingEngine:
             )
             for cfg_item in FUND_UNIVERSE
         ]
-        funds: List[FundTimingItem] = list(await asyncio.gather(*tasks))
+        funds, opp_radar = await asyncio.gather(
+            asyncio.gather(*tasks),
+            self._build_opportunity_radar(req, sentiment_map, start_str, end_str),
+        )
+        funds = list(funds)
 
         avail = [f for f in funds if f.available]
         strong_buy_cnt = sum(1 for f in avail if f.signal == "strong_buy")
@@ -589,6 +878,7 @@ class FundTimingEngine:
             updatedAt=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             summary=summary,
             funds=funds,
+            opportunityRadar=opp_radar,
         )
 
 

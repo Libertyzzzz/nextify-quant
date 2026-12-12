@@ -7,8 +7,9 @@ StrategyType = Literal['ma-cross', 'momentum', 'rsi', 'sentiment-dca', 'custom']
 ExecutionMode = Literal['next_open', 'close']
 PortfolioStrategyType = Literal['momentum-rotation', 'all-weather', 'custom-allocation']
 TradeSide = Literal['BUY', 'SELL']
-MarketCode = Literal['CN', 'HK', 'US', 'VN', 'GOLD', 'CRYPTO', 'MACRO']
+MarketCode = Literal['CN', 'HK', 'US', 'VN', 'GLOBAL', 'GOLD', 'CRYPTO', 'MACRO']
 OverviewRange = Literal['1d', '1m', '1y']
+AuditStatus = Literal['significant', 'moderate', 'weak']
 
 
 def _default_start_date() -> str:
@@ -121,6 +122,11 @@ class BacktestSummary(BaseModel):
     actualStartDate: str = Field(default="", description="实际数据起始日期")
     actualEndDate: str = Field(default="", description="实际数据结束日期")
     strategyNote: str = Field(default="", description="策略执行说明")
+    sharpeTStat: float = Field(default=0.0, description="夏普 t 检验值")
+    probabilisticSharpePct: float = Field(default=50.0, description="概率夏普比率 PSR%")
+    cvar95Pct: float = Field(default=0.0, description="95% 历史日均尾部亏损 CVaR%")
+    auditStatus: AuditStatus = Field(default="moderate", description="统计显著性评级")
+    auditLabel: str = Field(default="中等可信", description="统计显著性标签")
 
 
 class CurvePoint(BaseModel):
@@ -208,6 +214,11 @@ class PortfolioSummary(BaseModel):
     actualEndDate: str
     lastRunAt: str
     strategyNote: str = ""
+    sharpeTStat: float = 0.0
+    probabilisticSharpePct: float = 50.0
+    cvar95Pct: float = 0.0
+    auditStatus: AuditStatus = "moderate"
+    auditLabel: str = "中等可信"
 
 
 class PortfolioHoldingItem(BaseModel):

@@ -10,7 +10,7 @@ from app.schemas.quant import (
     CurvePoint,
     TradeRecord,
 )
-from app.engine.indicators import calculate_sma, calculate_rsi, calculate_drawdown
+from app.engine.indicators import calculate_sma, calculate_rsi, calculate_drawdown, calculate_return_audit
 from app.services.market_data import MarketDataUnavailableError, market_data_service
 
 
@@ -570,6 +570,7 @@ class BacktestEngine:
         profit_factor = (total_win / total_loss) if total_loss > 0 else (2.0 if total_win > 0 else 0.0)
 
         trade_count = len(all_trades) if req.strategyType == "sentiment-dca" else len(closed_trades)
+        audit = calculate_return_audit(period_returns, periods_per_year=periods_per_year)
 
         return BacktestSummary(
             totalReturn=round(total_return, 1),
@@ -590,6 +591,11 @@ class BacktestEngine:
             actualStartDate=actual_start,
             actualEndDate=actual_end,
             strategyNote=strategy_note,
+            sharpeTStat=audit["sharpeTStat"],
+            probabilisticSharpePct=audit["probabilisticSharpePct"],
+            cvar95Pct=audit["cvar95Pct"],
+            auditStatus=audit["auditStatus"],
+            auditLabel=audit["auditLabel"],
         )
 
 

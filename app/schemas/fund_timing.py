@@ -76,7 +76,59 @@ class FundTimingItem(BaseModel):
     rationale: str = ""
     holdingReturnPct: Optional[float] = None
     personalAdvice: Optional[str] = None
+    suggestedMaxPositionPct: float = 10.0
+    monthlyCvar95Pct: float = 0.0
     sparkline: List[float] = Field(default_factory=list)
+
+
+class PolicyHeadline(BaseModel):
+    title: str
+    source: str
+    time: str = ""
+
+
+class OpportunityItem(BaseModel):
+    fundKey: str
+    name: str
+    category: str
+    benchmarkSymbol: str
+    benchmarkName: str
+    referenceHint: str = ""
+    volatilityTier: VolatilityTier
+    available: bool = True
+    currentPrice: Optional[float] = None
+    drawdownFromPeakPct: float = 0.0
+    upsideToPeakPct: float = 0.0
+    reboundFromTroughPct: float = 0.0
+    buyDrawdownThresholdPct: float = 30.0
+    peakSourceWindow: str = "近12月高点"
+    ma20DistPct: float = 0.0
+    rsi14: float = 50.0
+    percentile1y: float = 50.0
+    oddsScore: float = 50.0
+    opportunityScore: float = 50.0
+    suggestedMaxPositionPct: float = 10.0
+    monthlyCvar95Pct: float = 0.0
+    signal: FundSignalLevel = "hold"
+    signalLabel: str = "中性观望"
+    stabilizingStatus: str = "趋势平稳"
+    actionHint: str = ""
+    policyTone: Literal["bullish", "neutral", "cautious"] = "neutral"
+    policyTag: str = "暂无强政策催化"
+    policyHeadlines: List[PolicyHeadline] = Field(default_factory=list)
+    aiReason: Optional[str] = None
+    sparkline: List[float] = Field(default_factory=list)
+
+
+class OpportunityRadarPayload(BaseModel):
+    topPicks: List[OpportunityItem] = Field(default_factory=list)
+    allCandidates: List[OpportunityItem] = Field(default_factory=list)
+    qualifiedCount: int = 0
+    newsCount: int = 0
+    newsSources: List[str] = Field(default_factory=list)
+    aiEnhanced: bool = False
+    emptyHint: Optional[str] = None
+    updatedAt: str = ""
 
 
 class FundTimingSummary(BaseModel):
@@ -98,3 +150,4 @@ class FundTimingResponse(BaseModel):
     updatedAt: str
     summary: FundTimingSummary
     funds: List[FundTimingItem]
+    opportunityRadar: Optional[OpportunityRadarPayload] = None

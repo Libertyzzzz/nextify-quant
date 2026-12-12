@@ -251,6 +251,104 @@ INDEX_CATALOG: List[IndexConfig] = [
         tx_code="sh000905",
         em_secid="1.000905",
     ),
+    IndexConfig(
+        symbol="CSISEMI",
+        name="中证半导体",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        em_secid="2.931865",
+    ),
+    IndexConfig(
+        symbol="CSIMED",
+        name="中证医疗",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sz399989",
+        em_secid="0.399989",
+    ),
+    IndexConfig(
+        symbol="CSICONS",
+        name="中证消费",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000932",
+        em_secid="1.000932",
+    ),
+    IndexConfig(
+        symbol="CSINEW",
+        name="中证新能源",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sz399808",
+        em_secid="0.399808",
+    ),
+    IndexConfig(
+        symbol="CSISECUR",
+        name="中证证券",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sz399975",
+        em_secid="0.399975",
+    ),
+    IndexConfig(
+        symbol="CSIDEF",
+        name="中证军工",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sz399967",
+        em_secid="0.399967",
+    ),
+    IndexConfig(
+        symbol="CSIAI",
+        name="中证人工智能",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        em_secid="2.930713",
+    ),
+    IndexConfig(
+        symbol="CSIMETAL",
+        name="有色金属",
+        market="CN",
+        featured=False,
+        currency="CNY",
+        session_labels=("09:30", "11:30/13:00", "15:00"),
+        tx_code="sh000819",
+        em_secid="1.000819",
+    ),
+    IndexConfig(
+        symbol="N225",
+        name="日经225",
+        market="GLOBAL",
+        featured=False,
+        currency="JPY",
+        session_labels=("08:00", "11:30/12:30", "14:00"),
+        em_secid="100.N225",
+        yf_symbol="^N225",
+    ),
+    IndexConfig(
+        symbol="GDAXI",
+        name="德国DAX30",
+        market="GLOBAL",
+        featured=False,
+        currency="EUR",
+        session_labels=("16:00", "20:00", "00:30"),
+        em_secid="100.GDAXI",
+        yf_symbol="^GDAXI",
+    ),
 ]
 
 INDEX_MAP: Dict[str, IndexConfig] = {cfg.symbol: cfg for cfg in INDEX_CATALOG}
@@ -1460,15 +1558,21 @@ class MarketDataService:
             fetchers = [
                 ("CNN Fear & Greed", lambda: self._fetch_cnn_fng_daily()),
             ]
-        elif cfg.symbol == "CSI930955":
+        elif cfg.symbol in ("CSI930955", "CSISEMI", "CSIAI"):
+            csindex_code = "930955" if cfg.symbol == "CSI930955" else ("931865" if cfg.symbol == "CSISEMI" else "930713")
             fetchers = [
                 ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
-                ("中证指数官网", lambda: self._fetch_csindex_daily("930955", start_str, end_str)),
+                ("中证指数官网", lambda code=csindex_code: self._fetch_csindex_daily(code, start_str, end_str)),
             ]
         elif cfg.market == "VN":
             fetchers = [
                 ("VNDirect", lambda: self._fetch_vndirect_daily("VNINDEX", start_str, end_str)),
                 ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
+            ]
+        elif cfg.market == "GLOBAL":
+            fetchers = [
+                ("Eastmoney 直连", lambda: self._fetch_em_kline_direct(cfg, start_str, end_str)),
+                ("Yahoo Finance", lambda: self._fetch_yf_daily(cfg, start_str, end_str)),
             ]
         elif cfg.market == "CN":
             fetchers = [

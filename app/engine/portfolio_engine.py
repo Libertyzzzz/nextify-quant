@@ -3,7 +3,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from app.engine.indicators import calculate_drawdown
+from app.engine.indicators import calculate_drawdown, calculate_return_audit
 from app.schemas.quant import (
     CurvePoint,
     PortfolioBacktestRequest,
@@ -677,6 +677,7 @@ class PortfolioEngine:
 
         calmar = (annual_ret / abs(max_dd)) if max_dd < -0.1 else 0.0
         avg_cash = float(equity_df["cash_ratio"].mean()) if not equity_df.empty else 0.0
+        audit = calculate_return_audit(rets, periods_per_year=252)
 
         return PortfolioSummary(
             strategyType=req.strategyType,
@@ -697,6 +698,11 @@ class PortfolioEngine:
             actualEndDate=actual_end,
             lastRunAt=datetime.now().strftime("%Y-%m-%d %H:%M"),
             strategyNote=strategy_note,
+            sharpeTStat=audit["sharpeTStat"],
+            probabilisticSharpePct=audit["probabilisticSharpePct"],
+            cvar95Pct=audit["cvar95Pct"],
+            auditStatus=audit["auditStatus"],
+            auditLabel=audit["auditLabel"],
         )
 
 
