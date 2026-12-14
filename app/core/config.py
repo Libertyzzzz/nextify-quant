@@ -12,6 +12,9 @@ class Settings(BaseSettings):
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:8080",
+        "https://nextifyos.com",
+        "https://www.nextifyos.com",
+        "http://nextifyos.com",
         "https://nextify.cn",
         "http://nextify.cn",
     ]
