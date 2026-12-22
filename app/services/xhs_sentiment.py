@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import math
@@ -506,8 +507,8 @@ class XhsSentimentService:
 
     async def _fetch_overseas_pulse(
         self, client: httpx.AsyncClient
-    ) -> Tuple[List[Tuple[str, str, int]], List[str]]:
-        """通过 Cloudflare Worker (pulse.nextify.cn) 聚合海外公开热搜与科技/加密趋势。"""
+    ) -> Tuple[List[Tuple[str, str, int, Optional[str]]], List[str]]:
+        """通过 Cloudflare Worker (pulse.nextify.cn) 聚合海外公开热搜、应用商店与社区/维基热度。"""
         pulse_url = (settings.GLOBAL_PULSE_URL or "").strip()
         if not pulse_url:
             return [], []
@@ -515,25 +516,38 @@ class XhsSentimentService:
         if settings.GLOBAL_PULSE_TOKEN:
             headers["X-Pulse-Token"] = settings.GLOBAL_PULSE_TOKEN
         try:
-            r = await client.get(pulse_url, headers=headers, timeout=5.5)
+            r = await client.get(pulse_url, headers=headers, timeout=9.0)
             r.raise_for_status()
             payload = r.json() or {}
             items = payload.get("items") or []
             sources = [str(s) for s in (payload.get("sources") or []) if s]
-            rows: List[Tuple[str, str, int]] = []
-            allowed = {"Google US", "Google 财经", "Hacker News", "CoinGecko"}
+            rows: List[Tuple[str, str, int, Optional[str]]] = []
+            allowed = {
+                "Google US",
+                "Google 财经",
+                "Hacker News",
+                "CoinGecko",
+                "App Store US",
+                "App Store CN",
+                "ApeWisdom",
+                "Wikipedia",
+            }
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 platform = str(item.get("platform") or "").strip()
-                title = str(item.get("title") or "").strip()
+                title = html.unescape(str(item.get("title") or "")).strip()
                 if platform not in allowed or not title:
                     continue
                 try:
                     rank = max(1, int(item.get("rank") or 1))
                 except (TypeError, ValueError):
                     rank = 1
-                rows.append((platform, title, rank))
+                raw_hint = item.get("assetHint")
+                asset_hint = str(raw_hint).strip().upper() if raw_hint else None
+                if asset_hint not in {"US", "GOLD", "CRYPTO", "CN", "HK", "ALL"}:
+                    asset_hint = None
+                rows.append((platform, title, rank, asset_hint))
             return rows, sources
         except Exception as exc:
             logger.warning("Overseas pulse fetch failed (%s): %s", pulse_url, exc)
@@ -622,11 +636,37 @@ class XhsSentimentService:
                 logger.warning("Toutiao hot board failed: %s", exc)
                 return []
 
-        baidu_list, weibo_list, toutiao_list, overseas_res = await asyncio.gather(
-            _baidu(), _weibo(), _toutiao(), self._fetch_overseas_pulse(client)
+        async def _appstore_cn() -> List[Tuple[str, int]]:
+            cn_apps = ("同花顺", "东方财富", "蚂蚁财富", "雪球", "大智慧", "通达信", "富途", "老虎", "天天基金", "涨乐财富通")
+            try:
+                r = await client.get(
+                    "https://rss.applemarketingtools.com/api/v2/cn/apps/top-free/50/apps.json",
+                    headers=DEFAULT_HEADERS,
+                    timeout=5.5,
+                )
+                r.raise_for_status()
+                results = ((r.json() or {}).get("feed") or {}).get("results") or []
+                hits: List[Tuple[str, int]] = []
+                for idx, app in enumerate(results, start=1):
+                    if not isinstance(app, dict):
+                        continue
+                    name = str(app.get("name") or "").strip()
+                    if name and any(kw in name for kw in cn_apps):
+                        hits.append((f"{name} 冲进国区免费榜 #{idx}", idx))
+                if hits:
+                    sources_ok.append("App Store CN")
+                return hits
+            except Exception as exc:
+                logger.debug("Direct App Store CN RSS fetch skipped: %s", exc)
+                return []
+
+        baidu_list, weibo_list, toutiao_list, cn_app_list, overseas_res = await asyncio.gather(
+            _baidu(), _weibo(), _toutiao(), _appstore_cn(), self._fetch_overseas_pulse(client)
         )
         overseas_rows, overseas_sources = overseas_res
-        sources_ok.extend(overseas_sources)
+        for src in overseas_sources:
+            if src not in sources_ok:
+                sources_ok.append(src)
 
         cn_topics: List[XhsHotTopic] = []
         global_topics: List[XhsHotTopic] = []
@@ -668,29 +708,100 @@ class XhsSentimentService:
                     )
                 )
 
-        coingecko_kept = 0
-        for platform_name, title, rank in overseas_rows:
+        # Direct App Store CN fallback entries
+        cn_app_kept = 0
+        for title, rank in cn_app_list:
+            norm = title.strip()
+            if not norm or norm in seen_titles or cn_app_kept >= 2:
+                continue
+            seen_titles.add(norm)
+            cn_app_kept += 1
+            asset_hits["CN"] = asset_hits.get("CN", 0) + 1
+            buzz_points += 22.0 if rank <= 10 else (15.0 if rank <= 20 else 9.0)
+            cn_topics.append(
+                XhsHotTopic(
+                    platform="App Store CN",
+                    title=norm[:64],
+                    matchedAsset=ASSET_LABELS["CN"],
+                    rank=rank,
+                    polarity="euphoria" if rank <= 20 else "neutral",
+                    region="CN",
+                )
+            )
+
+        platform_kept: Dict[str, int] = {}
+        platform_caps: Dict[str, int] = {
+            "CoinGecko": 2,
+            "ApeWisdom": 3,
+            "Wikipedia": 2,
+            "App Store US": 2,
+            "App Store CN": 2,
+        }
+        for platform_name, title, rank, asset_hint in overseas_rows:
             norm = title.strip()
             if not norm or norm in seen_titles:
                 continue
+            cap = platform_caps.get(platform_name)
+            if cap is not None and platform_kept.get(platform_name, 0) >= cap:
+                continue
+
+            if platform_name == "App Store CN":
+                asset_key = asset_hint or "CN"
+                seen_titles.add(norm)
+                platform_kept[platform_name] = platform_kept.get(platform_name, 0) + 1
+                asset_hits[asset_key] = asset_hits.get(asset_key, 0) + 1
+                buzz_points += 22.0 if rank <= 10 else (15.0 if rank <= 20 else 9.0)
+                cn_topics.append(
+                    XhsHotTopic(
+                        platform="App Store CN",
+                        title=norm[:64],
+                        matchedAsset=ASSET_LABELS.get(asset_key, "A股科技"),
+                        rank=rank,
+                        polarity="euphoria" if rank <= 20 else "neutral",
+                        region="CN",
+                    )
+                )
+                continue
+
             if platform_name == "CoinGecko":
-                if coingecko_kept >= 2:
-                    continue
-                asset_key, polarity = _classify_headline(norm, default_asset="CRYPTO")
-                coingecko_kept += 1
+                asset_key, polarity = _classify_headline(norm, default_asset=asset_hint or "CRYPTO")
+            elif platform_name == "App Store US":
+                asset_key = asset_hint or "CRYPTO"
+                polarity = "euphoria" if rank <= 20 else "neutral"
+            elif platform_name == "ApeWisdom":
+                asset_key, polarity = _classify_headline(norm, default_asset=asset_hint or "US")
+                if "+" in norm and any(tok in norm for tok in ("+5", "+6", "+7", "+8", "+9", "+10", "+20")):
+                    polarity = "euphoria"
+            elif platform_name == "Wikipedia":
+                asset_key = asset_hint or "US"
+                spike_match = re.search(r"(\d+(?:\.\d+)?)x", norm)
+                ratio = float(spike_match.group(1)) if spike_match else 1.0
+                polarity = "euphoria" if ratio >= 1.8 else "neutral"
             else:
-                asset_key, polarity = _classify_headline(norm)
+                asset_key, polarity = _classify_headline(norm, default_asset=asset_hint)
+
             if not asset_key:
                 continue
             seen_titles.add(norm)
+            platform_kept[platform_name] = platform_kept.get(platform_name, 0) + 1
             asset_hits[asset_key] = asset_hits.get(asset_key, 0) + 1
-            rank_weight = 1.3 if rank <= 8 else 0.85
-            if polarity == "euphoria":
-                buzz_points += 10.0 * rank_weight
-            elif polarity == "panic":
-                buzz_points -= 3.0 * rank_weight
+
+            if platform_name == "App Store US":
+                buzz_points += 24.0 if rank <= 10 else (16.0 if rank <= 20 else 9.0)
+            elif platform_name == "Wikipedia":
+                spike_match = re.search(r"(\d+(?:\.\d+)?)x", norm)
+                ratio = float(spike_match.group(1)) if spike_match else 1.0
+                buzz_points += 18.0 if ratio >= 2.0 else (11.0 if ratio >= 1.4 else 5.0)
+            elif platform_name == "ApeWisdom":
+                buzz_points += 8.0 if polarity == "euphoria" else 5.0
             else:
-                buzz_points += 6.0 * rank_weight
+                rank_weight = 1.3 if rank <= 8 else 0.85
+                if polarity == "euphoria":
+                    buzz_points += 10.0 * rank_weight
+                elif polarity == "panic":
+                    buzz_points -= 3.0 * rank_weight
+                else:
+                    buzz_points += 6.0 * rank_weight
 
             global_topics.append(
                 XhsHotTopic(
@@ -705,7 +816,7 @@ class XhsSentimentService:
 
         cn_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
         global_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
-        merged_topics = cn_topics[:6] + global_topics[:6]
+        merged_topics = cn_topics[:6] + global_topics[:8]
         merged_topics.sort(key=lambda t: (0 if t.polarity == "euphoria" else 1, t.rank))
 
         social_score = round(_clamp(28.0 + buzz_points, 12.0, 98.0), 1)

@@ -40,6 +40,10 @@ class XhsHotTopic(BaseModel):
         "Google 财经",
         "Hacker News",
         "CoinGecko",
+        "App Store US",
+        "App Store CN",
+        "ApeWisdom",
+        "Wikipedia",
     ]
     title: str
     matchedAsset: str
