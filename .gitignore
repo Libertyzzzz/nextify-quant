@@ -75,3 +75,7 @@ data/
 *.csv
 *.sqlite
 *.db
+
+# Cloudflare Wrangler local cache & state
+.wrangler/
+.dev.vars
